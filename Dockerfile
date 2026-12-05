@@ -28,7 +28,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       -o /out/admin ./cmd/admin
 
 # ---- runtime ---------------------------------------------------------------
-FROM alpine:3.22
+FROM alpine:3.24
 
 RUN apk add --no-cache ca-certificates tzdata su-exec && \
     addgroup -g 10001 -S app && \
