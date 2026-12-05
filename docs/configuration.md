@@ -1,0 +1,88 @@
+# 配置参考
+
+所有配置通过环境变量注入。**格式错误会阻止启动**（不会静默回退默认值），必填项缺失同样报错。
+
+## 必填
+
+| 变量 | 示例 | 说明 |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgres://user:pass@host:5432/db?sslmode=require` | PostgreSQL 连接串。生产环境使用 `sslmode=require`/`verify-full` |
+| `STORAGE_DIR` | `/data/blobs` | Blob 根目录，需可写；建议独立卷 |
+
+## HTTP
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `HTTP_ADDR` | `:8080` | 监听地址（host:port） |
+| `HTTP_READ_HEADER_TIMEOUT` | `10s` | 读取请求头超时（防 slowloris） |
+| `HTTP_IDLE_TIMEOUT` | `120s` | keep-alive 空闲超时 |
+| `HTTP_SHUTDOWN_TIMEOUT` | `25s` | 优雅停机等待在途请求的时间 |
+| `HTTP_MAX_HEADER_BYTES` | `1048576` | 请求头大小上限 |
+| `MAX_UPLOAD_BYTES` | `536870912` | 单次上传明文大小上限（512MiB，最大 100GiB） |
+| `METRICS_ENABLED` | `true` | 是否暴露 `/metrics` |
+
+> 未设置 `HTTP_READ_TIMEOUT`/`HTTP_WRITE_TIMEOUT`：大文件上传下载会超过常见固定超时。慢客户端由读头超时、连接空闲超时、请求体上限与反向代理层限制共同约束。
+
+## 数据库
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `DB_MAX_CONNS` | `20` | 连接池最大连接数 |
+| `DB_MIN_CONNS` | `2` | 连接池最小连接数（0–MaxConns） |
+| `DB_CONNECT_TIMEOUT` | `10s` | 建立连接超时 |
+| `DB_MAX_CONN_LIFETIME` | `1h` | 连接最大存活时间 |
+| `DB_MAX_CONN_IDLE_TIME` | `15m` | 连接最大空闲时间 |
+| `DB_STATEMENT_TIMEOUT` | `30s` | 会话级 `statement_timeout` |
+
+启动时自动执行内嵌迁移（带 advisory lock，支持多实例并发启动）。
+
+## Blob 存储
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `STORAGE_FSYNC` | `true` | 写入后 fsync 文件与父目录；仅在明确接受崩溃丢数据时关闭 |
+| `STORAGE_COMPRESSION` | `zstd` | `zstd` 或 `none` |
+| `STORAGE_ZSTD_LEVEL` | `3` | zstd 级别 1–22；越高越省空间越耗 CPU |
+| `STORAGE_MIN_COMPRESS_BYTES` | `512` | 小于该明文字节数不压缩 |
+| `STORAGE_GC_INTERVAL` | `0` | 后台 GC 间隔；`0` 关闭（改用 cron 执行 `admin gc`） |
+| `STORAGE_GC_RETENTION` | `1h` | GC 保护窗口，必须大于一次上传的最大耗时 |
+
+## 认证与限流
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `AUTH_CACHE_TTL` | `30s` | Key 查询缓存 TTL；`0` 禁用缓存 |
+| `AUTH_CACHE_NEGATIVE_TTL` | `5s` | 未找到 Key 的负缓存 TTL（降低暴力尝试对 DB 的压力） |
+| `AUTH_RATE_LIMIT_RPS` | `50` | 每 Key 每秒令牌数；`0` 禁用限流 |
+| `AUTH_RATE_LIMIT_BURST` | `100` | 每 Key 突发容量；限流开启时必须 > 0 |
+
+> 吊销 Key 后最长需 `AUTH_CACHE_TTL` 才生效（缓存）。需要立即生效时重启服务或等待 TTL 自然过期。
+
+## 日志
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error` |
+| `LOG_FORMAT` | `json` | `json` 或 `text` |
+
+日志不包含 token、密钥或文件内容；访问日志包含 `api_key_id`（仅 UUID）。
+
+## 调优建议
+
+- **高吞吐小文件**：`AUTH_CACHE_TTL` 保持 30s，`STORAGE_MIN_COMPRESS_BYTES` 调大（如 4096）以减少无效压缩；`DB_MAX_CONNS` 与 PostgreSQL `max_connections` 匹配。
+- **大文件/省空间**：`STORAGE_ZSTD_LEVEL` 3–6；`MAX_UPLOAD_BYTES` 按业务调整；确保 `STORAGE_DIR` 与临时目录同盘且有余量（上传峰值 ≈ 2×单文件大小）。
+- **稳定性**：保持 `STORAGE_FSYNC=true`；GC 保护窗口 ≥ 最大上传耗时（含慢客户端），否则可能与上传竞态。
+- **内存**：每请求使用固定缓冲区（上传 128KiB、下载 32KiB）+ zstd 窗口；并发上传数直接影响内存，建议在网关层限制并发。
+
+## 示例：最小化生产配置
+
+```bash
+DATABASE_URL='postgres://123png:********@db.internal:5432/123png?sslmode=verify-full'
+STORAGE_DIR=/var/lib/123png/blobs
+HTTP_ADDR=127.0.0.1:8080          # 仅由同机反向代理访问
+MAX_UPLOAD_BYTES=2147483648
+STORAGE_GC_INTERVAL=1h
+STORAGE_GC_RETENTION=2h
+LOG_LEVEL=info
+LOG_FORMAT=json
+```

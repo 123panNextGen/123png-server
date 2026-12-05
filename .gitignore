@@ -19,6 +19,13 @@ coverage.xml
 *.coverprofile
 profile.cov
 
+# Build / runtime artifacts
+bin/
+data/
+key.txt
+server.log
+*.pid
+
 # Dependency directories (remove the comment below to include it)
 # vendor/
 

@@ -1,0 +1,25 @@
+# Build artifacts
+bin/
+coverage.out
+coverage.html
+*.test
+
+# Go workspace
+go.work
+go.work.sum
+
+# Local runtime data and secrets
+data/
+.env
+*.pem
+*.key
+
+# Editors
+.idea/
+.vscode/
+.DS_Store
+
+# Git
+.git
+.gitignore
+.github

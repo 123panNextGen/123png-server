@@ -1,0 +1,166 @@
+package config
+
+import (
+	"log/slog"
+	"testing"
+	"time"
+)
+
+func lookupFrom(m map[string]string) func(string) string {
+	return func(k string) string { return m[k] }
+}
+
+func TestLoadDefaults(t *testing.T) {
+	t.Parallel()
+	cfg, err := LoadFrom(lookupFrom(map[string]string{
+		"DATABASE_URL": "postgres://localhost/db",
+		"STORAGE_DIR":  "/tmp/blobs",
+	}))
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if cfg.HTTP.Addr != ":8080" {
+		t.Errorf("addr = %q", cfg.HTTP.Addr)
+	}
+	if cfg.HTTP.MaxUploadBytes != 512<<20 {
+		t.Errorf("max upload = %d", cfg.HTTP.MaxUploadBytes)
+	}
+	if cfg.Storage.Compression != CompressionZstd || cfg.Storage.ZstdLevel != 3 {
+		t.Errorf("storage = %+v", cfg.Storage)
+	}
+	if cfg.Storage.Fsync != true {
+		t.Error("fsync should default to true")
+	}
+	if cfg.Auth.CacheTTL != 30*time.Second || cfg.Auth.RateLimitRPS != 50 {
+		t.Errorf("auth = %+v", cfg.Auth)
+	}
+	if cfg.Log.Level != slog.LevelInfo || cfg.Log.Format != "json" {
+		t.Errorf("log = %+v", cfg.Log)
+	}
+}
+
+func TestLoadOverrides(t *testing.T) {
+	t.Parallel()
+	cfg, err := LoadFrom(lookupFrom(map[string]string{
+		"DATABASE_URL":          "postgres://db/app",
+		"STORAGE_DIR":           "/data/blobs",
+		"HTTP_ADDR":             "127.0.0.1:9090",
+		"MAX_UPLOAD_BYTES":      "1024",
+		"DB_MAX_CONNS":          "5",
+		"DB_MIN_CONNS":          "1",
+		"STORAGE_COMPRESSION":   "none",
+		"STORAGE_FSYNC":         "false",
+		"STORAGE_GC_INTERVAL":   "10m",
+		"LOG_LEVEL":             "debug",
+		"LOG_FORMAT":            "text",
+		"AUTH_CACHE_TTL":        "0s",
+		"AUTH_RATE_LIMIT_RPS":   "0",
+		"AUTH_RATE_LIMIT_BURST": "0",
+		"METRICS_ENABLED":       "false",
+	}))
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if cfg.HTTP.Addr != "127.0.0.1:9090" || cfg.HTTP.MaxUploadBytes != 1024 || cfg.HTTP.MetricsEnabled {
+		t.Errorf("http = %+v", cfg.HTTP)
+	}
+	if cfg.DB.MaxConns != 5 || cfg.DB.MinConns != 1 {
+		t.Errorf("db = %+v", cfg.DB)
+	}
+	if cfg.Storage.Compression != CompressionNone || cfg.Storage.Fsync || cfg.Storage.GCInterval != 10*time.Minute {
+		t.Errorf("storage = %+v", cfg.Storage)
+	}
+	if cfg.Log.Level != slog.LevelDebug || cfg.Log.Format != "text" {
+		t.Errorf("log = %+v", cfg.Log)
+	}
+}
+
+func TestValidateRejectsInvalid(t *testing.T) {
+	t.Parallel()
+	valid := func() Config {
+		c, err := LoadFrom(lookupFrom(map[string]string{
+			"DATABASE_URL": "postgres://db/app",
+			"STORAGE_DIR":  "/data",
+		}))
+		if err != nil {
+			t.Fatalf("base config invalid: %v", err)
+		}
+		return c
+	}
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"no database", func(c *Config) { c.DB.URL = "" }},
+		{"no storage dir", func(c *Config) { c.Storage.Dir = "" }},
+		{"bad addr", func(c *Config) { c.HTTP.Addr = "not-an-address" }},
+		{"zero upload", func(c *Config) { c.HTTP.MaxUploadBytes = 0 }},
+		{"huge upload", func(c *Config) { c.HTTP.MaxUploadBytes = 200 << 30 }},
+		{"bad compression", func(c *Config) { c.Storage.Compression = "lz4" }},
+		{"bad zstd level", func(c *Config) { c.Storage.ZstdLevel = 23 }},
+		{"min conns > max", func(c *Config) { c.DB.MinConns = c.DB.MaxConns + 1 }},
+		{"negative rate", func(c *Config) { c.Auth.RateLimitRPS = -1 }},
+		{"burst without rate", func(c *Config) { c.Auth.RateLimitBurst = 0 }},
+		{"negative gc", func(c *Config) { c.Storage.GCInterval = -time.Second }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := valid()
+			tc.mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
+func TestLoadRejectsMalformedValues(t *testing.T) {
+	t.Parallel()
+	base := map[string]string{
+		"DATABASE_URL": "postgres://db/app",
+		"STORAGE_DIR":  "/data",
+	}
+	tests := map[string]string{
+		"MAX_UPLOAD_BYTES":         "many",
+		"HTTP_READ_HEADER_TIMEOUT": "soon",
+		"DB_MAX_CONNS":             "lots",
+		"AUTH_RATE_LIMIT_RPS":      "fast",
+		"STORAGE_FSYNC":            "sometimes",
+		"LOG_LEVEL":                "verbose",
+		"STORAGE_ZSTD_LEVEL":       "3.5",
+	}
+	for key, value := range tests {
+		t.Run(key, func(t *testing.T) {
+			env := make(map[string]string, len(base)+1)
+			for k, v := range base {
+				env[k] = v
+			}
+			env[key] = value
+			if _, err := LoadFrom(lookupFrom(env)); err == nil {
+				t.Fatalf("%s=%q should be rejected", key, value)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsUnknownLogFormat(t *testing.T) {
+	t.Parallel()
+	if _, err := LoadFrom(lookupFrom(map[string]string{
+		"DATABASE_URL": "postgres://db/app",
+		"STORAGE_DIR":  "/data",
+		"LOG_FORMAT":   "xml",
+	})); err == nil {
+		t.Fatal("unknown LOG_FORMAT should be rejected")
+	}
+}
+
+func TestRedacted(t *testing.T) {
+	t.Parallel()
+	cfg := Config{DB: DB{URL: "postgres://user:pass@host/db"}}
+	if got := cfg.Redacted().DB.URL; got != "***" {
+		t.Fatalf("redacted url = %q", got)
+	}
+	if cfg.DB.URL == "***" {
+		t.Fatal("Redacted must not mutate the original")
+	}
+}
