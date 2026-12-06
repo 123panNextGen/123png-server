@@ -464,24 +464,36 @@ func (s *Store) RecordAudit(ctx context.Context, ev domain.AuditEvent) error {
 	return nil
 }
 
-// ListAudit returns audit events newest first.
-func (s *Store) ListAudit(ctx context.Context, limit int, action string, actor uuid.UUID) ([]domain.AuditEvent, error) {
+// ListAudit returns audit events newest first, filtered by q.
+func (s *Store) ListAudit(ctx context.Context, q domain.AuditQuery) ([]domain.AuditEvent, error) {
+	limit := q.Limit
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	var actorParam *uuid.UUID
-	if actor != uuid.Nil {
-		actorParam = &actor
+	var actorParam, fileParam *uuid.UUID
+	if q.ActorKeyID != uuid.Nil {
+		actorParam = &q.ActorKeyID
+	}
+	if q.FileID != uuid.Nil {
+		fileParam = &q.FileID
+	}
+	var hashParam []byte
+	if q.Hash != nil {
+		hashParam = q.Hash[:]
 	}
 	rows, err := s.pool.Query(ctx, `SELECT id, created_at,
 			COALESCE(actor_key_id::text, ''), action, outcome,
 			COALESCE(file_id::text, ''), blob_hash, size_bytes,
 			COALESCE(request_id, ''), COALESCE(remote_addr, '')
 		FROM audit_events
-		WHERE ($1::text = '' OR action = $1)
-		  AND ($2::uuid IS NULL OR actor_key_id = $2)
+		WHERE ($1::timestamptz IS NULL OR created_at >= $1)
+		  AND ($2::timestamptz IS NULL OR created_at < $2)
+		  AND ($3::text = '' OR action = $3)
+		  AND ($4::uuid IS NULL OR actor_key_id = $4)
+		  AND ($5::uuid IS NULL OR file_id = $5)
+		  AND ($6::bytea IS NULL OR blob_hash = $6)
 		ORDER BY created_at DESC, id DESC
-		LIMIT $3`, action, actorParam, limit)
+		LIMIT $7`, q.After, q.Before, q.Action, actorParam, fileParam, hashParam, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list audit events: %w", err)
 	}

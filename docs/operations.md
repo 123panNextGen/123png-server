@@ -57,6 +57,7 @@ storage.example.com {
 | 垃圾回收 | `admin gc -dry-run` 预览；`admin gc -retention 1h -trash-retention 168h` 执行 |
 | 完整性校验 | `admin verify -limit 1000`（全量可省略 `-limit`，耗时与数据量成正比）；或开启 `STORAGE_VERIFY_INTERVAL` |
 | 审计检索 | `admin audit -limit 50 -action file.delete -key <uuid>`（输出含 request_id/来源 IP） |
+| 审计导出 | `admin audit -since 24h -format csv > audit.csv`（也可按 `-file`/`-hash`/`-until` 过滤） |
 | 清理临时文件 | `admin clean-tmp -age 24h` |
 | 版本信息 | `admin version` / `123png-server` 启动日志 |
 
@@ -86,6 +87,15 @@ storage.example.com {
 - `audit_events` 记录上传/秒传/下载/删除/恢复/清除，字段：actor key、action、outcome、file、hash、size、request_id、remote_addr、时间。
 - 审计写入失败仅告警，不阻塞业务；建议对日志中的 `record audit event failed` 告警。
 - `AUDIT_RETENTION` 控制保留期（默认 90 天，`0` 不裁剪）；合规需要更长保留时请定期导出到外部 SIEM。
+- 检索参数：`-since`/`-until`（RFC3339 或相对时长，如 `-since 24h`）、`-action`、`-key`、`-file`、`-hash`、`-limit`（1–1000）、`-format table|csv`。
+- 建议每日导出（cron，注意转义 `%`）：
+
+```cron
+5 3 * * * cd /opt/123png && DATABASE_URL="$DATABASE_URL" STORAGE_DIR=/data/blobs \
+  ./admin audit -since 24h -format csv > /var/log/123png/audit-$(date +\%F).csv
+```
+
+- 输出为 UTF-8 CSV，含时间、action、outcome、actor、file、size、hash、request_id、remote_addr；可直接导入 SIEM/日志平台。
 - 不记录 token、文件名以外的内容、文件字节。
 
 ### 配额管理

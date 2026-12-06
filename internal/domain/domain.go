@@ -143,6 +143,17 @@ type AuditEvent struct {
 	CreatedAt  time.Time
 }
 
+// AuditQuery filters audit event listings. Zero values mean "no filter".
+type AuditQuery struct {
+	Limit      int
+	After      *time.Time // inclusive lower bound on created_at
+	Before     *time.Time // exclusive upper bound on created_at
+	Action     string
+	ActorKeyID uuid.UUID
+	FileID     uuid.UUID
+	Hash       *[32]byte
+}
+
 // EncodeCursor serialises a keyset pagination position.
 func EncodeCursor(createdAt time.Time, id uuid.UUID) string {
 	raw := fmt.Sprintf("%d|%s", createdAt.UTC().UnixNano(), id.String())

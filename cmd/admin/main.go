@@ -4,11 +4,13 @@ package main
 
 import (
 	"context"
+	"encoding/csv"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"text/tabwriter"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/123panNextGen/123png-server/internal/auth"
 	"github.com/123panNextGen/123png-server/internal/config"
 	"github.com/123panNextGen/123png-server/internal/db"
+	"github.com/123panNextGen/123png-server/internal/domain"
 	"github.com/123panNextGen/123png-server/internal/logging"
 	"github.com/123panNextGen/123png-server/internal/service"
 	"github.com/123panNextGen/123png-server/internal/storage/blob"
@@ -325,20 +328,59 @@ func cmdStats(args []string) error {
 
 func cmdAudit(args []string) error {
 	fs := flags("audit")
-	limit := fs.Int("limit", 100, "maximum events to show")
+	limit := fs.Int("limit", 100, "maximum events to show (1-1000)")
 	action := fs.String("action", "", "filter by action (e.g. file.delete)")
 	keyID := fs.String("key", "", "filter by actor key id")
+	fileID := fs.String("file", "", "filter by file id")
+	hashHex := fs.String("hash", "", "filter by content hash (64 hex chars)")
+	since := fs.String("since", "", "lower time bound: RFC3339 or relative duration (e.g. 24h)")
+	until := fs.String("until", "", "exclusive upper time bound: RFC3339 or relative duration")
+	format := fs.String("format", "table", "output format: table or csv")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	var actor uuid.UUID
+	if *format != "table" && *format != "csv" {
+		return fmt.Errorf("invalid -format %q (want table or csv)", *format)
+	}
+
+	query := domain.AuditQuery{Limit: *limit, Action: *action}
+	now := time.Now()
+	if *since != "" {
+		ts, err := parseAuditTime(*since, now)
+		if err != nil {
+			return fmt.Errorf("invalid -since: %w", err)
+		}
+		query.After = &ts
+	}
+	if *until != "" {
+		ts, err := parseAuditTime(*until, now)
+		if err != nil {
+			return fmt.Errorf("invalid -until: %w", err)
+		}
+		query.Before = &ts
+	}
 	if *keyID != "" {
 		id, err := uuid.Parse(*keyID)
 		if err != nil {
 			return fmt.Errorf("invalid -key: %w", err)
 		}
-		actor = id
+		query.ActorKeyID = id
 	}
+	if *fileID != "" {
+		id, err := uuid.Parse(*fileID)
+		if err != nil {
+			return fmt.Errorf("invalid -file: %w", err)
+		}
+		query.FileID = id
+	}
+	if *hashHex != "" {
+		h, err := blob.ParseHash(*hashHex)
+		if err != nil {
+			return fmt.Errorf("invalid -hash: %w", err)
+		}
+		query.Hash = &h
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	e, closeFn, err := open(ctx)
@@ -346,9 +388,12 @@ func cmdAudit(args []string) error {
 		return err
 	}
 	defer closeFn()
-	events, err := e.repo.ListAudit(ctx, *limit, *action, actor)
+	events, err := e.repo.ListAudit(ctx, query)
 	if err != nil {
 		return err
+	}
+	if *format == "csv" {
+		return writeAuditCSV(events)
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "TIME\tACTION\tOUTCOME\tACTOR\tFILE\tSIZE\tHASH\tREQUEST_ID\tREMOTE")
@@ -370,6 +415,38 @@ func cmdAudit(args []string) error {
 			ev.Size, hash, ev.RequestID, ev.RemoteAddr)
 	}
 	return tw.Flush()
+}
+
+func writeAuditCSV(events []domain.AuditEvent) error {
+	w := csv.NewWriter(os.Stdout)
+	header := []string{"time", "action", "outcome", "actor_key_id", "file_id", "size_bytes", "hash", "request_id", "remote_addr"}
+	if err := w.Write(header); err != nil {
+		return err
+	}
+	for _, ev := range events {
+		hash := ""
+		if ev.Hash != nil {
+			hash = blob.HashHex(*ev.Hash)
+		}
+		row := []string{
+			ev.CreatedAt.UTC().Format(time.RFC3339Nano), ev.Action, ev.Outcome,
+			ev.ActorKeyID.String(), ev.FileID.String(), strconv.FormatInt(ev.Size, 10),
+			hash, ev.RequestID, ev.RemoteAddr,
+		}
+		if err := w.Write(row); err != nil {
+			return err
+		}
+	}
+	w.Flush()
+	return w.Error()
+}
+
+// parseAuditTime accepts RFC3339 timestamps or relative durations such as 24h.
+func parseAuditTime(v string, now time.Time) (time.Time, error) {
+	if d, err := time.ParseDuration(v); err == nil {
+		return now.Add(-d).UTC(), nil
+	}
+	return time.Parse(time.RFC3339, v)
 }
 
 func cmdVerify(args []string) error {

@@ -273,7 +273,7 @@ func TestAuditEvents(t *testing.T) {
 			t.Fatalf("RecordAudit: %v", err)
 		}
 	}
-	all, err := repo.ListAudit(ctx, 10, "", uuid.Nil)
+	all, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10})
 	if err != nil || len(all) != len(events) {
 		t.Fatalf("ListAudit = %d, %v", len(all), err)
 	}
@@ -283,14 +283,39 @@ func TestAuditEvents(t *testing.T) {
 	if all[3].Hash == nil || *all[3].Hash != hash || all[3].RequestID != "req-1" {
 		t.Fatalf("hash/request metadata lost: %+v", all[3])
 	}
-	filtered, err := repo.ListAudit(ctx, 10, domain.ActionFileUpload, uuid.Nil)
+	filtered, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, Action: domain.ActionFileUpload})
 	if err != nil || len(filtered) != 1 {
 		t.Fatalf("action filter = %d, %v", len(filtered), err)
 	}
-	byActor, err := repo.ListAudit(ctx, 10, "", other.ID)
+	byActor, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, ActorKeyID: other.ID})
 	if err != nil || len(byActor) != 1 || byActor[0].Action != domain.ActionFileDownload {
 		t.Fatalf("actor filter = %+v, %v", byActor, err)
 	}
+	// File, hash and time-range filters.
+	fileID := events[0].FileID
+	byFile, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, FileID: fileID})
+	if err != nil || len(byFile) != 1 || byFile[0].FileID != fileID {
+		t.Fatalf("file filter = %+v, %v", byFile, err)
+	}
+	byHash, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, Hash: &hash})
+	if err != nil || len(byHash) != 1 {
+		t.Fatalf("hash filter = %+v, %v", byHash, err)
+	}
+	past := time.Now().UTC().Add(-time.Hour)
+	future := time.Now().UTC().Add(time.Hour)
+	recent, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, After: &past})
+	if err != nil || len(recent) != len(events) {
+		t.Fatalf("after filter = %d, %v", len(recent), err)
+	}
+	beforeFuture, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, Before: &future})
+	if err != nil || len(beforeFuture) != len(events) {
+		t.Fatalf("before filter = %d, %v", len(beforeFuture), err)
+	}
+	ancient, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, Before: &past})
+	if err != nil || len(ancient) != 0 {
+		t.Fatalf("old time filter = %d, %v", len(ancient), err)
+	}
+
 	pruned, err := repo.PruneAudit(ctx, time.Now().UTC().Add(time.Hour))
 	if err != nil || pruned != int64(len(events)) {
 		t.Fatalf("PruneAudit = %d, %v", pruned, err)
