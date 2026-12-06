@@ -36,6 +36,7 @@ type Service interface {
 	Delete(ctx context.Context, p auth.Principal, id uuid.UUID, purge bool) error
 	Restore(ctx context.Context, p auth.Principal, id uuid.UUID) (domain.File, error)
 	BatchDelete(ctx context.Context, p auth.Principal, ids []uuid.UUID, purge bool) (service.BatchDeleteResult, error)
+	BatchRestore(ctx context.Context, p auth.Principal, ids []uuid.UUID) (service.BatchRestoreResult, error)
 	CreateShare(ctx context.Context, req service.CreateShareRequest) (service.ShareResult, error)
 	ListShares(ctx context.Context, p auth.Principal, fileID *uuid.UUID, limit int) ([]domain.Share, error)
 	RevokeShare(ctx context.Context, p auth.Principal, id uuid.UUID) (domain.Share, error)
@@ -109,6 +110,7 @@ func New(opts Options) (*Server, error) {
 	mux.HandleFunc("POST /api/v1/files", s.require(auth.ScopeWrite, s.handleUpload))
 	mux.HandleFunc("POST /api/v1/files/instant", s.require(auth.ScopeWrite, s.handleInstantUpload))
 	mux.HandleFunc("POST /api/v1/files/batch-delete", s.require(auth.ScopeWrite, s.handleBatchDelete))
+	mux.HandleFunc("POST /api/v1/files/batch-restore", s.require(auth.ScopeWrite, s.handleBatchRestore))
 	mux.HandleFunc("GET /api/v1/files", s.require(auth.ScopeRead, s.handleList))
 	mux.HandleFunc("POST /api/v1/files/{id}/shares", s.require(auth.ScopeWrite, s.handleCreateShare))
 	mux.HandleFunc("GET /api/v1/shares", s.require(auth.ScopeRead, s.handleListShares))
@@ -386,28 +388,29 @@ func (s *Server) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
-	seen := make(map[uuid.UUID]bool, len(req.IDs))
-	ids := make([]uuid.UUID, 0, len(req.IDs))
-	for _, raw := range req.IDs {
-		id, err := uuid.Parse(raw)
-		if err != nil {
-			writeError(w, r, http.StatusBadRequest, "invalid_request", "ids must be UUIDs")
-			return
-		}
-		if !seen[id] {
-			seen[id] = true
-			ids = append(ids, id)
-		}
-	}
-	if len(ids) == 0 {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "ids must not be empty")
-		return
-	}
-	if len(ids) > service.MaxBatchDelete {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", fmt.Sprintf("at most %d ids per batch", service.MaxBatchDelete))
+	ids, ok := parseBatchIDs(w, r, req.IDs)
+	if !ok {
 		return
 	}
 	res, err := s.svc.BatchDelete(r.Context(), p, ids, req.Purge)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleBatchRestore(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	var req batchDeleteRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	ids, ok := parseBatchIDs(w, r, req.IDs)
+	if !ok {
+		return
+	}
+	res, err := s.svc.BatchRestore(r.Context(), p, ids)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -638,6 +641,32 @@ func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) boo
 		return false
 	}
 	return true
+}
+
+// parseBatchIDs validates and de-duplicates a batch id list.
+func parseBatchIDs(w http.ResponseWriter, r *http.Request, rawIDs []string) ([]uuid.UUID, bool) {
+	seen := make(map[uuid.UUID]bool, len(rawIDs))
+	ids := make([]uuid.UUID, 0, len(rawIDs))
+	for _, raw := range rawIDs {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", "ids must be UUIDs")
+			return nil, false
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "ids must not be empty")
+		return nil, false
+	}
+	if len(ids) > service.MaxBatchDelete {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", fmt.Sprintf("at most %d ids per batch", service.MaxBatchDelete))
+		return nil, false
+	}
+	return ids, true
 }
 
 // fail converts an error into an HTTP response, logging internal failures.

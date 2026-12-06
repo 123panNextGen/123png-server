@@ -786,6 +786,31 @@ func (s *Service) DownloadShared(ctx context.Context, token string, consume bool
 	return SharedDownload{Share: share, File: file, Body: body, Codec: desc.Codec}, nil
 }
 
+// BatchRestoreResult reports per-file outcomes for a batch restore.
+type BatchRestoreResult struct {
+	Restored []uuid.UUID          `json:"restored"`
+	Errors   map[uuid.UUID]string `json:"errors,omitempty"`
+}
+
+// BatchRestore restores up to MaxBatchDelete files from the recycle bin.
+func (s *Service) BatchRestore(ctx context.Context, p auth.Principal, ids []uuid.UUID) (BatchRestoreResult, error) {
+	if len(ids) == 0 {
+		return BatchRestoreResult{}, fmt.Errorf("%w: at least one file id is required", domain.ErrInvalid)
+	}
+	if len(ids) > MaxBatchDelete {
+		return BatchRestoreResult{}, fmt.Errorf("%w: at most %d files per batch", domain.ErrInvalid, MaxBatchDelete)
+	}
+	res := BatchRestoreResult{Restored: make([]uuid.UUID, 0, len(ids)), Errors: make(map[uuid.UUID]string)}
+	for _, id := range ids {
+		if _, err := s.Restore(ctx, p, id); err != nil {
+			res.Errors[id] = publicError(err)
+			continue
+		}
+		res.Restored = append(res.Restored, id)
+	}
+	return res, nil
+}
+
 // GCReport summarises a garbage collection run.
 type GCReport struct {
 	BlobRowsDeleted   int

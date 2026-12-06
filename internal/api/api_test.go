@@ -220,6 +220,21 @@ func (f *fakeService) BatchDelete(ctx context.Context, p auth.Principal, ids []u
 	return res, nil
 }
 
+func (f *fakeService) BatchRestore(ctx context.Context, p auth.Principal, ids []uuid.UUID) (service.BatchRestoreResult, error) {
+	res := service.BatchRestoreResult{Restored: make([]uuid.UUID, 0, len(ids))}
+	for _, id := range ids {
+		if _, err := f.Restore(ctx, p, id); err != nil {
+			if res.Errors == nil {
+				res.Errors = make(map[uuid.UUID]string)
+			}
+			res.Errors[id] = err.Error()
+			continue
+		}
+		res.Restored = append(res.Restored, id)
+	}
+	return res, nil
+}
+
 func (f *fakeService) UploadExisting(_ context.Context, req service.InstantUploadRequest) (service.UploadResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1098,5 +1113,36 @@ func TestShareValidationAndTrash(t *testing.T) {
 	}
 	if rec = api.publicRequest(t, http.MethodGet, created.URL); rec.Code != http.StatusNotFound {
 		t.Fatalf("trashed share = %d", rec.Code)
+	}
+}
+
+func TestBatchRestoreAPI(t *testing.T) {
+	t.Parallel()
+	api := newTestAPI(t, testAPIOptions{})
+	var ids []string
+	for i := 0; i < 2; i++ {
+		rec := api.request(t, http.MethodPost, "/api/v1/files", bytes.NewReader([]byte{byte('a' + i)}), map[string]string{
+			"X-File-Name": "r.txt",
+		})
+		ids = append(ids, decodeJSON[fileResponse](t, rec).ID.String())
+	}
+	body, _ := json.Marshal(map[string]any{"ids": ids})
+	if rec := api.request(t, http.MethodPost, "/api/v1/files/batch-delete", bytes.NewReader(body), nil); rec.Code != http.StatusOK {
+		t.Fatalf("batch delete = %d", rec.Code)
+	}
+	rec := api.request(t, http.MethodPost, "/api/v1/files/batch-restore", bytes.NewReader(body), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batch restore = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var res service.BatchRestoreResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Restored) != 2 || len(res.Errors) != 0 {
+		t.Fatalf("restore = %+v", res)
+	}
+	rec = api.request(t, http.MethodGet, "/api/v1/files?state=deleted", nil, nil)
+	if list := decodeJSON[listResponse](t, rec); len(list.Items) != 0 {
+		t.Fatalf("trash not empty: %d", len(list.Items))
 	}
 }

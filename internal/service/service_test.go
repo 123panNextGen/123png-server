@@ -1157,3 +1157,35 @@ func otherPrincipal() auth.Principal {
 		auth.ScopeRead: true, auth.ScopeWrite: true,
 	}}
 }
+
+func TestBatchRestore(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	p := e.principal()
+	var ids []uuid.UUID
+	for i := 0; i < 2; i++ {
+		ids = append(ids, e.upload(t, p, "r.txt", string(rune('x'+i))).File.ID)
+	}
+	if _, err := e.svc.BatchDelete(context.Background(), p, ids, false); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.svc.BatchRestore(context.Background(), p, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Restored) != 2 || len(res.Errors) != 0 {
+		t.Fatalf("restore result = %+v", res)
+	}
+	active, _, _ := e.svc.List(context.Background(), p, domain.StateActive, 10, "")
+	if len(active) != 2 {
+		t.Fatalf("active = %d", len(active))
+	}
+	missing := uuid.New()
+	res, err = e.svc.BatchRestore(context.Background(), p, []uuid.UUID{missing})
+	if err != nil || res.Errors[missing] != "not found" {
+		t.Fatalf("missing restore = %+v, %v", res, err)
+	}
+	if _, err := e.svc.BatchRestore(context.Background(), p, nil); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid, got %v", err)
+	}
+}

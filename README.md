@@ -79,6 +79,7 @@ make build
 | `POST` | `/api/v1/files` | `write` | 上传原始字节流，`X-File-Name` 指定文件名 |
 | `POST` | `/api/v1/files/instant` | `write` | 秒传：为自己已拥有的 hash 新建文件记录 |
 | `POST` | `/api/v1/files/batch-delete` | `write` | 批量软删除/清除（≤1000 个） |
+| `POST` | `/api/v1/files/batch-restore` | `write` | 批量从回收站恢复 |
 | `GET` | `/api/v1/files?state=active\|deleted\|all` | `read` | 分页列出（`limit`、`cursor`） |
 | `GET` | `/api/v1/files/{id}` | `read` | 文件元数据 |
 | `GET` | `/api/v1/files/{id}/content` | `read` | 下载内容，支持 `ETag`/`If-None-Match`/`Range`/`HEAD` |

@@ -215,6 +215,18 @@ Content-Type: application/json
 - 返回 `{"deleted":[...],"errors":{"<uuid>":"..."}}`；单个失败不影响其余。
 - 权限与审计与单文件删除一致。
 
+## 批量恢复
+
+```
+POST /api/v1/files/batch-restore
+Content-Type: application/json
+
+{"ids": ["uuid1", "uuid2"]}
+```
+
+- 最多 1000 个，自动去重；逐项恢复，部分失败返回 `errors`，不影响其他项。
+- 返回 `{"restored":[...],"errors":{"<uuid>":"..."}}`；普通 Key 仅能恢复自己的文件，`admin` 可跨所有者。
+
 ## 分享链接
 
 分享链接使用独立的 `shr_` 令牌，**无需 API Key** 即可下载；令牌明文只在创建响应中出现一次，服务端仅保存 SHA-256。
