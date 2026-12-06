@@ -4,9 +4,39 @@
 
 ## [Unreleased]
 
+### Added
+
+- 签名分享链接（`shr_` 令牌）：过期时间、最大下载次数、撤销、公开 Range 下载、审计；令牌仅存 SHA-256。
+- 迁移 `0003_shares.sql`；分享管理 API 与 smoke 覆盖。
+- 批量恢复接口 `POST /api/v1/files/batch-restore`。
+- `admin audit` 支持时间范围、actor/file/hash 过滤与 CSV 导出。
+
 ### Planned
 
 见 [TODO.md](TODO.md)。
+
+## [0.2.0] - 2026-12-06
+
+### Added
+
+- Range 下载（单段/后缀/If-Range/206/416），raw Blob 直接 seek。
+- 秒传：所有者范围 hash 预检（`/api/v1/blobs/{hash}`）与免传输建文件（`/api/v1/files/instant`）。
+- 回收站：软删除、`state` 过滤、恢复、`purge`、到期 GC；批量删除接口。
+- 审计日志：`audit_events`、请求元数据关联、`admin audit`、保留期裁剪。
+- 配额：按 Key 文件数/字节、全局存储上限，`507` 错误码。
+- 直接 TLS（`HTTP_TLS_CERT`/`HTTP_TLS_KEY`，最低 TLS 1.2）。
+- MIME 白名单（`UPLOAD_CONTENT_TYPE_ALLOWLIST`）。
+- 后台 Blob 完整性校验（间隔、批量、游标续扫、指标）。
+- `scripts/backup.sh` / `scripts/restore.sh` 备份恢复工具。
+- 新迁移 `0002_soft_delete_audit.sql`；配置启动即校验非法值。
+- 文档、smoke、集成测试覆盖上述能力。
+
+### Changed
+
+- 删除语义由立即删除改为软删除（回收站）；物理删除需 `purge=true` 或 GC 到期。
+- 列表接口新增 `state` 参数，默认仅返回活跃文件。
+- 指标 `storage_files_deleted_total` 增加 `result` 标签；新增恢复/校验指标。
+- 去重/秒传探测按所有者隔离，避免跨租户内容探测。
 
 ## [0.1.0] - 2026-01-01
 

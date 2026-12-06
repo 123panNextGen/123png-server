@@ -3,11 +3,14 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,16 +21,26 @@ import (
 	"github.com/123panNextGen/123png-server/internal/metrics"
 	"github.com/123panNextGen/123png-server/internal/ratelimit"
 	"github.com/123panNextGen/123png-server/internal/service"
+	"github.com/123panNextGen/123png-server/internal/storage/blob"
 	"github.com/123panNextGen/123png-server/internal/version"
 )
 
 // Service is the file service interface required by the API.
 type Service interface {
 	Upload(ctx context.Context, req service.UploadRequest) (service.UploadResult, error)
+	UploadExisting(ctx context.Context, req service.InstantUploadRequest) (service.UploadResult, error)
+	HasHash(ctx context.Context, p auth.Principal, hash [32]byte) (size int64, ok bool, err error)
 	Download(ctx context.Context, p auth.Principal, id uuid.UUID) (service.Download, error)
 	Get(ctx context.Context, p auth.Principal, id uuid.UUID) (domain.File, error)
-	List(ctx context.Context, p auth.Principal, limit int, cursor string) ([]domain.File, string, error)
-	Delete(ctx context.Context, p auth.Principal, id uuid.UUID) error
+	List(ctx context.Context, p auth.Principal, state domain.FileState, limit int, cursor string) ([]domain.File, string, error)
+	Delete(ctx context.Context, p auth.Principal, id uuid.UUID, purge bool) error
+	Restore(ctx context.Context, p auth.Principal, id uuid.UUID) (domain.File, error)
+	BatchDelete(ctx context.Context, p auth.Principal, ids []uuid.UUID, purge bool) (service.BatchDeleteResult, error)
+	BatchRestore(ctx context.Context, p auth.Principal, ids []uuid.UUID) (service.BatchRestoreResult, error)
+	CreateShare(ctx context.Context, req service.CreateShareRequest) (service.ShareResult, error)
+	ListShares(ctx context.Context, p auth.Principal, fileID *uuid.UUID, limit int) ([]domain.Share, error)
+	RevokeShare(ctx context.Context, p auth.Principal, id uuid.UUID) (domain.Share, error)
+	DownloadShared(ctx context.Context, token string, consume bool) (service.SharedDownload, error)
 }
 
 // Options configures the API server.
@@ -95,8 +108,17 @@ func New(opts Options) (*Server, error) {
 	}
 	mux.HandleFunc("GET /api/v1/whoami", s.require(auth.ScopeRead, s.handleWhoami))
 	mux.HandleFunc("POST /api/v1/files", s.require(auth.ScopeWrite, s.handleUpload))
+	mux.HandleFunc("POST /api/v1/files/instant", s.require(auth.ScopeWrite, s.handleInstantUpload))
+	mux.HandleFunc("POST /api/v1/files/batch-delete", s.require(auth.ScopeWrite, s.handleBatchDelete))
+	mux.HandleFunc("POST /api/v1/files/batch-restore", s.require(auth.ScopeWrite, s.handleBatchRestore))
 	mux.HandleFunc("GET /api/v1/files", s.require(auth.ScopeRead, s.handleList))
+	mux.HandleFunc("POST /api/v1/files/{id}/shares", s.require(auth.ScopeWrite, s.handleCreateShare))
+	mux.HandleFunc("GET /api/v1/shares", s.require(auth.ScopeRead, s.handleListShares))
+	mux.HandleFunc("DELETE /api/v1/shares/{id}", s.require(auth.ScopeWrite, s.handleRevokeShare))
+	mux.HandleFunc("GET /api/v1/shares/{token}/content", s.handleSharedDownload)
+	mux.HandleFunc("GET /api/v1/blobs/{hash}", s.require(auth.ScopeRead, s.handleByHash))
 	mux.HandleFunc("GET /api/v1/files/{id}", s.require(auth.ScopeRead, s.handleGet))
+	mux.HandleFunc("POST /api/v1/files/{id}/restore", s.require(auth.ScopeWrite, s.handleRestore))
 	mux.HandleFunc("GET /api/v1/files/{id}/content", s.require(auth.ScopeRead, s.handleDownload))
 	mux.HandleFunc("DELETE /api/v1/files/{id}", s.require(auth.ScopeWrite, s.handleDelete))
 	mux.HandleFunc("/", s.handleNotFound)
@@ -104,6 +126,7 @@ func New(opts Options) (*Server, error) {
 	s.handler = httpserver.Chain(
 		mux,
 		httpserver.RequestID(),
+		httpserver.RequestMeta(),
 		httpserver.AccessLog(s.logger),
 		httpserver.Metrics(s.metrics),
 		httpserver.Recoverer(s.logger),
@@ -212,6 +235,62 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, toFileResponse(res.File, !res.BlobCreated))
 }
 
+type instantUploadRequest struct {
+	Hash        string  `json:"hash"`
+	Name        string  `json:"name"`
+	ContentType string  `json:"content_type"`
+	Size        *int64  `json:"size"`
+	FileID      *string `json:"file_id"`
+}
+
+func (s *Server) handleInstantUpload(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	var req instantUploadRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	hash, err := blob.ParseHash(req.Hash)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "hash must be a 64 character SHA-256 hex string")
+		return
+	}
+	size := int64(-1)
+	if req.Size != nil {
+		size = *req.Size
+		if size < 0 {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", "size must not be negative")
+			return
+		}
+	}
+	var fileID *uuid.UUID
+	if req.FileID != nil && *req.FileID != "" {
+		id, err := uuid.Parse(*req.FileID)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", "file_id must be a UUID")
+			return
+		}
+		fileID = &id
+	}
+	res, err := s.svc.UploadExisting(r.Context(), service.InstantUploadRequest{
+		Principal:   p,
+		Name:        req.Name,
+		ContentType: req.ContentType,
+		Hash:        hash,
+		Size:        size,
+		FileID:      fileID,
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	status := http.StatusCreated
+	if !res.FileCreated {
+		status = http.StatusOK
+	}
+	w.Header().Set("Location", "/api/v1/files/"+res.File.ID.String())
+	writeJSON(w, status, toFileResponse(res.File, true))
+}
+
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFrom(r.Context())
 	id, ok := parseID(w, r)
@@ -236,7 +315,12 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	if limit > 1000 {
 		limit = 1000
 	}
-	files, next, err := s.svc.List(r.Context(), p, limit, r.URL.Query().Get("cursor"))
+	state, err := domain.ParseFileState(r.URL.Query().Get("state"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	files, next, err := s.svc.List(r.Context(), p, state, limit, r.URL.Query().Get("cursor"))
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -248,13 +332,108 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, listResponse{Items: items, NextCursor: next})
 }
 
+func (s *Server) handleByHash(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	hash, err := blob.ParseHash(r.PathValue("hash"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "hash must be a 64 character SHA-256 hex string")
+		return
+	}
+	size, ok, err := s.svc.HasHash(r.Context(), p, hash)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if !ok {
+		writeError(w, r, http.StatusNotFound, "not_found", "no accessible content with this hash")
+		return
+	}
+	h := w.Header()
+	h.Set("ETag", `"`+blob.HashHex(hash)+`"`)
+	h.Set("X-Blob-Hash", blob.HashHex(hash))
+	h.Set("X-Blob-Size", strconv.FormatInt(size, 10))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"exists": true,
+		"hash":   blob.HashHex(hash),
+		"size":   size,
+	})
+}
+
+func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	file, err := s.svc.Restore(r.Context(), p, id)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toFileResponse(file, false))
+}
+
+type batchDeleteRequest struct {
+	IDs   []string `json:"ids"`
+	Purge bool     `json:"purge"`
+}
+
+func (s *Server) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	var req batchDeleteRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	ids, ok := parseBatchIDs(w, r, req.IDs)
+	if !ok {
+		return
+	}
+	res, err := s.svc.BatchDelete(r.Context(), p, ids, req.Purge)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleBatchRestore(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	var req batchDeleteRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	ids, ok := parseBatchIDs(w, r, req.IDs)
+	if !ok {
+		return
+	}
+	res, err := s.svc.BatchRestore(r.Context(), p, ids)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFrom(r.Context())
 	id, ok := parseID(w, r)
 	if !ok {
 		return
 	}
-	if err := s.svc.Delete(r.Context(), p, id); err != nil {
+	purge := false
+	if raw := r.URL.Query().Get("purge"); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", "purge must be a boolean")
+			return
+		}
+		purge = v
+	}
+	if err := s.svc.Delete(r.Context(), p, id, purge); err != nil {
 		s.fail(w, r, err)
 		return
 	}
@@ -273,28 +452,221 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = dl.Body.Close() }()
+	s.streamContent(w, r, dl.File, dl.Body)
+}
 
-	etag := dl.File.ETag()
+// handleSharedDownload serves a public share link. It intentionally has no API
+// key authentication: possession of the unguessable token is the credential.
+func (s *Server) handleSharedDownload(w http.ResponseWriter, r *http.Request) {
+	if s.limiter != nil && !s.limiter.Allow("share-ip:"+clientIP(r)) {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many requests")
+		return
+	}
+	token := r.PathValue("token")
+	consume := r.Method != http.MethodHead
+	dl, err := s.svc.DownloadShared(r.Context(), token, consume)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	defer func() { _ = dl.Body.Close() }()
+	s.streamContent(w, r, dl.File, dl.Body)
+}
+
+type createShareRequest struct {
+	ExpiresInSeconds *int64 `json:"expires_in_seconds"`
+	MaxDownloads     int64  `json:"max_downloads"`
+}
+
+func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	var req createShareRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	var expiresIn time.Duration
+	if req.ExpiresInSeconds != nil {
+		if *req.ExpiresInSeconds < 0 {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", "expires_in_seconds must not be negative")
+			return
+		}
+		expiresIn = time.Duration(*req.ExpiresInSeconds) * time.Second
+	}
+	res, err := s.svc.CreateShare(r.Context(), service.CreateShareRequest{
+		Principal:    p,
+		FileID:       id,
+		ExpiresIn:    expiresIn,
+		MaxDownloads: req.MaxDownloads,
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"share": toShareResponse(res.Share, time.Now()),
+		"token": res.Token,
+		"url":   "/api/v1/shares/" + res.Token + "/content",
+	})
+}
+
+func (s *Server) handleListShares(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	limit, err := parseIntQuery(r, "limit", 100)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	var fileID *uuid.UUID
+	if raw := r.URL.Query().Get("file_id"); raw != "" {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", "file_id must be a UUID")
+			return
+		}
+		fileID = &id
+	}
+	shares, err := s.svc.ListShares(r.Context(), p, fileID, limit)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	items := make([]shareResponse, 0, len(shares))
+	now := time.Now()
+	for _, sh := range shares {
+		items = append(items, toShareResponse(sh, now))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleRevokeShare(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	raw := r.PathValue("id")
+	id, err := uuid.Parse(raw)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "share id must be a UUID")
+		return
+	}
+	if _, err := s.svc.RevokeShare(r.Context(), p, id); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// streamContent writes a file body with ETag/Range support. The caller owns the
+// body and closes it.
+func (s *Server) streamContent(w http.ResponseWriter, r *http.Request, file domain.File, body io.ReadCloser) {
+	size := file.Size
+	etag := file.ETag()
 	h := w.Header()
 	h.Set("ETag", etag)
-	h.Set("Content-Type", dl.File.ContentType)
+	h.Set("Content-Type", file.ContentType)
 	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Content-Disposition", contentDisposition(dl.File.Name))
+	h.Set("Content-Disposition", contentDisposition(file.Name))
 	h.Set("Cache-Control", "private, max-age=0, must-revalidate")
+	h.Set("Accept-Ranges", "bytes")
 
 	if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	h.Set("Content-Length", fmt.Sprintf("%d", dl.File.Size))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
+
+	start, length, partial, rangeErr := parseRange(r.Header.Get("Range"), size)
+	if rangeErr != nil {
+		h.Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+		writeError(w, r, http.StatusRequestedRangeNotSatisfiable, "range_not_satisfiable", "requested range is not satisfiable")
 		return
 	}
-	if _, err := io.Copy(w, dl.Body); err != nil {
-		// Headers are already sent; the connection is the only signal left.
-		s.logger.WarnContext(r.Context(), "stream file failed", "file_id", dl.File.ID, "error", err)
+	if partial && !ifRangeMatches(r.Header.Get("If-Range"), etag) {
+		partial = false
 	}
+	if partial {
+		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size))
+		h.Set("Content-Length", strconv.FormatInt(length, 10))
+	} else {
+		h.Set("Content-Length", strconv.FormatInt(size, 10))
+	}
+	if r.Method == http.MethodHead {
+		if partial {
+			w.WriteHeader(http.StatusPartialContent)
+		} else {
+			w.WriteHeader(http.StatusOK)
+		}
+		return
+	}
+	if partial {
+		w.WriteHeader(http.StatusPartialContent)
+		if seeker, ok := body.(io.Seeker); ok {
+			if _, err := seeker.Seek(start, io.SeekStart); err != nil {
+				s.logger.ErrorContext(r.Context(), "seek blob for range failed", "file_id", file.ID, "error", err)
+				return
+			}
+		} else if _, err := io.CopyN(io.Discard, body, start); err != nil {
+			s.logger.WarnContext(r.Context(), "skip blob bytes for range failed", "file_id", file.ID, "error", err)
+			return
+		}
+		if _, err := io.CopyN(w, body, length); err != nil {
+			s.logger.WarnContext(r.Context(), "stream range failed", "file_id", file.ID, "error", err)
+		}
+		return
+	}
+	if _, err := io.Copy(w, body); err != nil {
+		// Headers are already sent; the connection is the only signal left.
+		s.logger.WarnContext(r.Context(), "stream file failed", "file_id", file.ID, "error", err)
+	}
+}
+
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// decodeJSON decodes a small JSON body, writing an error response on failure.
+func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "invalid JSON body: "+err.Error())
+		return false
+	}
+	return true
+}
+
+// parseBatchIDs validates and de-duplicates a batch id list.
+func parseBatchIDs(w http.ResponseWriter, r *http.Request, rawIDs []string) ([]uuid.UUID, bool) {
+	seen := make(map[uuid.UUID]bool, len(rawIDs))
+	ids := make([]uuid.UUID, 0, len(rawIDs))
+	for _, raw := range rawIDs {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", "ids must be UUIDs")
+			return nil, false
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "ids must not be empty")
+		return nil, false
+	}
+	if len(ids) > service.MaxBatchDelete {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", fmt.Sprintf("at most %d ids per batch", service.MaxBatchDelete))
+		return nil, false
+	}
+	return ids, true
 }
 
 // fail converts an error into an HTTP response, logging internal failures.

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,15 +23,18 @@ import (
 
 // fakeRepo is an in-memory Repository used to test the service in isolation.
 type fakeRepo struct {
-	mu    sync.Mutex
-	files map[uuid.UUID]domain.File
-	blobs map[[32]byte]domain.Blob
+	mu     sync.Mutex
+	files  map[uuid.UUID]domain.File
+	blobs  map[[32]byte]domain.Blob
+	audits []domain.AuditEvent
+	shares map[uuid.UUID]domain.Share
 }
 
 func newFakeRepo() *fakeRepo {
 	return &fakeRepo{
-		files: make(map[uuid.UUID]domain.File),
-		blobs: make(map[[32]byte]domain.Blob),
+		files:  make(map[uuid.UUID]domain.File),
+		blobs:  make(map[[32]byte]domain.Blob),
+		shares: make(map[uuid.UUID]domain.Share),
 	}
 }
 
@@ -62,7 +66,25 @@ func (r *fakeRepo) GetFile(_ context.Context, id uuid.UUID) (domain.File, error)
 	return f, nil
 }
 
-func (r *fakeRepo) ListFiles(_ context.Context, owner uuid.UUID, all bool, limit int, cursor string) ([]domain.File, string, error) {
+func (r *fakeRepo) FindFileByHash(_ context.Context, owner uuid.UUID, hash [32]byte) (domain.File, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var newest *domain.File
+	for _, f := range r.files {
+		if f.OwnerID == owner && f.Hash == hash && f.DeletedAt == nil {
+			if newest == nil || f.CreatedAt.After(newest.CreatedAt) {
+				cpy := f
+				newest = &cpy
+			}
+		}
+	}
+	if newest == nil {
+		return domain.File{}, domain.ErrNotFound
+	}
+	return *newest, nil
+}
+
+func (r *fakeRepo) ListFiles(_ context.Context, owner uuid.UUID, all bool, state domain.FileState, limit int, cursor string) ([]domain.File, string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	afterTime, afterID, err := domain.DecodeCursor(cursor)
@@ -73,6 +95,16 @@ func (r *fakeRepo) ListFiles(_ context.Context, owner uuid.UUID, all bool, limit
 	for _, f := range r.files {
 		if !all && f.OwnerID != owner {
 			continue
+		}
+		switch state {
+		case domain.StateActive:
+			if f.DeletedAt != nil {
+				continue
+			}
+		case domain.StateDeleted:
+			if f.DeletedAt == nil {
+				continue
+			}
 		}
 		out = append(out, f)
 	}
@@ -102,7 +134,40 @@ func (r *fakeRepo) ListFiles(_ context.Context, owner uuid.UUID, all bool, limit
 	return out, next, nil
 }
 
-func (r *fakeRepo) DeleteFile(_ context.Context, id, owner uuid.UUID, admin bool) (domain.File, bool, error) {
+func (r *fakeRepo) SoftDeleteFile(_ context.Context, id, owner uuid.UUID, admin bool, now time.Time) (domain.File, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f, ok := r.files[id]
+	if !ok {
+		return domain.File{}, domain.ErrNotFound
+	}
+	if !admin && f.OwnerID != owner {
+		return domain.File{}, domain.ErrForbidden
+	}
+	if f.DeletedAt == nil {
+		deleted := now
+		f.DeletedAt = &deleted
+		r.files[id] = f
+	}
+	return f, nil
+}
+
+func (r *fakeRepo) RestoreFile(_ context.Context, id, owner uuid.UUID, admin bool) (domain.File, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f, ok := r.files[id]
+	if !ok {
+		return domain.File{}, domain.ErrNotFound
+	}
+	if !admin && f.OwnerID != owner {
+		return domain.File{}, domain.ErrForbidden
+	}
+	f.DeletedAt = nil
+	r.files[id] = f
+	return f, nil
+}
+
+func (r *fakeRepo) PurgeFile(_ context.Context, id, owner uuid.UUID, admin bool) (domain.File, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	f, ok := r.files[id]
@@ -122,6 +187,141 @@ func (r *fakeRepo) DeleteFile(_ context.Context, id, owner uuid.UUID, admin bool
 		r.blobs[f.Hash] = b
 	}
 	return f, orphaned, nil
+}
+
+func (r *fakeRepo) ListExpiredDeleted(_ context.Context, cutoff time.Time, limit int) ([]domain.File, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []domain.File
+	for _, f := range r.files {
+		if f.DeletedAt != nil && f.DeletedAt.Before(cutoff) {
+			out = append(out, f)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (r *fakeRepo) OwnerUsage(_ context.Context, owner uuid.UUID) (int64, int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var files, bytes int64
+	for _, f := range r.files {
+		if f.OwnerID == owner && f.DeletedAt == nil {
+			files++
+			bytes += f.Size
+		}
+	}
+	return files, bytes, nil
+}
+
+func (r *fakeRepo) CreateShare(_ context.Context, share domain.Share) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.shares[share.ID] = share
+	return nil
+}
+
+func (r *fakeRepo) ListShares(_ context.Context, owner uuid.UUID, all bool, fileID *uuid.UUID, limit int) ([]domain.Share, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.Share, 0, len(r.shares))
+	for _, sh := range r.shares {
+		if !all && sh.OwnerID != owner {
+			continue
+		}
+		if fileID != nil && sh.FileID != *fileID {
+			continue
+		}
+		out = append(out, sh)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (r *fakeRepo) RevokeShare(_ context.Context, id, owner uuid.UUID, admin bool, now time.Time) (domain.Share, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	share, ok := r.shares[id]
+	if !ok {
+		return domain.Share{}, domain.ErrNotFound
+	}
+	if !admin && share.OwnerID != owner {
+		return domain.Share{}, domain.ErrForbidden
+	}
+	if share.RevokedAt == nil {
+		revoked := now
+		share.RevokedAt = &revoked
+		r.shares[id] = share
+	}
+	return share, nil
+}
+
+func (r *fakeRepo) GetShareByTokenHash(_ context.Context, hash [32]byte) (domain.Share, domain.File, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, sh := range r.shares {
+		if sh.TokenHash == hash {
+			file, ok := r.files[sh.FileID]
+			if !ok || file.DeletedAt != nil {
+				return domain.Share{}, domain.File{}, domain.ErrNotFound
+			}
+			return sh, file, nil
+		}
+	}
+	return domain.Share{}, domain.File{}, domain.ErrNotFound
+}
+
+func (r *fakeRepo) ConsumeShareDownload(_ context.Context, id uuid.UUID, now time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	share, ok := r.shares[id]
+	if !ok || !share.Active(now) {
+		return false, nil
+	}
+	share.DownloadCount++
+	r.shares[id] = share
+	return true, nil
+}
+
+func (r *fakeRepo) StorageStats(context.Context) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var total int64
+	for _, b := range r.blobs {
+		total += b.StoredSize
+	}
+	return total, nil
+}
+
+func (r *fakeRepo) RecordAudit(_ context.Context, ev domain.AuditEvent) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ev.ID = int64(len(r.audits) + 1)
+	ev.CreatedAt = time.Now().UTC()
+	r.audits = append(r.audits, ev)
+	return nil
+}
+
+func (r *fakeRepo) PruneAudit(_ context.Context, cutoff time.Time) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	kept := r.audits[:0]
+	var pruned int64
+	for _, ev := range r.audits {
+		if ev.CreatedAt.Before(cutoff) {
+			pruned++
+			continue
+		}
+		kept = append(kept, ev)
+	}
+	r.audits = kept
+	return pruned, nil
 }
 
 func (r *fakeRepo) BlobExists(_ context.Context, hash [32]byte) (bool, error) {
@@ -177,6 +377,11 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
+	return newTestEnvWith(t, Options{})
+}
+
+func newTestEnvWith(t *testing.T, overrides Options) *testEnv {
+	t.Helper()
 	dir := t.TempDir()
 	fs, err := blob.NewFS(blob.Options{
 		Dir:             dir,
@@ -189,14 +394,15 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 	repo := newFakeRepo()
 	env := &testEnv{repo: repo, fs: fs, dir: dir, now: time.Now().UTC()}
-	svc, err := New(Options{
-		Repository:     repo,
-		Blobs:          fs,
-		Spooler:        fs,
-		MaxUploadBytes: 1 << 20,
-		Logger:         slog.New(slog.DiscardHandler),
-		Now:            func() time.Time { return env.now },
-	})
+	overrides.Repository = repo
+	overrides.Blobs = fs
+	overrides.Spooler = fs
+	if overrides.MaxUploadBytes == 0 {
+		overrides.MaxUploadBytes = 1 << 20
+	}
+	overrides.Logger = slog.New(slog.DiscardHandler)
+	overrides.Now = func() time.Time { return env.now }
+	svc, err := New(overrides)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -375,10 +581,10 @@ func TestDownloadAndDeletePermissions(t *testing.T) {
 	}
 	_ = dl.Body.Close()
 
-	if err := e.svc.Delete(context.Background(), other, result.File.ID); !errors.Is(err, domain.ErrForbidden) {
+	if err := e.svc.Delete(context.Background(), other, result.File.ID, false); !errors.Is(err, domain.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden, got %v", err)
 	}
-	if err := e.svc.Delete(context.Background(), owner, result.File.ID); err != nil {
+	if err := e.svc.Delete(context.Background(), owner, result.File.ID, true); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	if _, err := e.svc.Get(context.Background(), owner, result.File.ID); !errors.Is(err, domain.ErrNotFound) {
@@ -395,13 +601,13 @@ func TestDeleteKeepsSharedBlob(t *testing.T) {
 	p := e.principal()
 	a := e.upload(t, p, "a.txt", "shared")
 	b := e.upload(t, p, "b.txt", "shared")
-	if err := e.svc.Delete(context.Background(), p, a.File.ID); err != nil {
+	if err := e.svc.Delete(context.Background(), p, a.File.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.fs.Stat(context.Background(), a.File.Hash); err != nil {
 		t.Fatalf("blob should survive while referenced: %v", err)
 	}
-	if err := e.svc.Delete(context.Background(), p, b.File.ID); err != nil {
+	if err := e.svc.Delete(context.Background(), p, b.File.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.fs.Stat(context.Background(), a.File.Hash); !blob.IsNotFound(err) {
@@ -417,21 +623,21 @@ func TestListPagination(t *testing.T) {
 		e.now = e.now.Add(time.Second)
 		e.upload(t, p, "f.txt", string(rune('a'+i)))
 	}
-	page1, cursor, err := e.svc.List(context.Background(), p, 2, "")
+	page1, cursor, err := e.svc.List(context.Background(), p, domain.StateActive, 2, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(page1) != 2 || cursor == "" {
 		t.Fatalf("page1 len=%d cursor=%q", len(page1), cursor)
 	}
-	page2, cursor2, err := e.svc.List(context.Background(), p, 2, cursor)
+	page2, cursor2, err := e.svc.List(context.Background(), p, domain.StateActive, 2, cursor)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(page2) != 2 || cursor2 == "" {
 		t.Fatalf("page2 len=%d cursor=%q", len(page2), cursor2)
 	}
-	page3, cursor3, err := e.svc.List(context.Background(), p, 2, cursor2)
+	page3, cursor3, err := e.svc.List(context.Background(), p, domain.StateActive, 2, cursor2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -542,5 +748,444 @@ func TestNormalizeContentType(t *testing.T) {
 		if got := normalizeContentType(in); got != want {
 			t.Errorf("normalizeContentType(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestRecycleBinLifecycle(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	p := e.principal()
+	res := e.upload(t, p, "trash.txt", "trash content")
+
+	if err := e.svc.Delete(context.Background(), p, res.File.ID, false); err != nil {
+		t.Fatalf("soft delete: %v", err)
+	}
+	if _, err := e.svc.Get(context.Background(), p, res.File.ID); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("deleted file should be hidden, got %v", err)
+	}
+	if _, err := e.svc.Download(context.Background(), p, res.File.ID); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("deleted file download should be hidden, got %v", err)
+	}
+	// Blob payload is retained while the file sits in the recycle bin.
+	if _, err := e.fs.Stat(context.Background(), res.File.Hash); err != nil {
+		t.Fatalf("blob should survive soft delete: %v", err)
+	}
+	active, _, err := e.svc.List(context.Background(), p, domain.StateActive, 10, "")
+	if err != nil || len(active) != 0 {
+		t.Fatalf("active list = %d, %v", len(active), err)
+	}
+	trash, _, err := e.svc.List(context.Background(), p, domain.StateDeleted, 10, "")
+	if err != nil || len(trash) != 1 || trash[0].DeletedAt == nil {
+		t.Fatalf("trash list = %+v, %v", trash, err)
+	}
+	// Administrators may read recycle-bin content for recovery.
+	admin := e.principal(auth.ScopeAdmin)
+	dl, err := e.svc.Download(context.Background(), admin, res.File.ID)
+	if err != nil {
+		t.Fatalf("admin download: %v", err)
+	}
+	_ = dl.Body.Close()
+
+	restored, err := e.svc.Restore(context.Background(), p, res.File.ID)
+	if err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if restored.DeletedAt != nil {
+		t.Fatal("restored file should not be deleted")
+	}
+	if _, err := e.svc.Get(context.Background(), p, res.File.ID); err != nil {
+		t.Fatalf("restored file should be visible: %v", err)
+	}
+	// Soft delete again and purge permanently.
+	if err := e.svc.Delete(context.Background(), p, res.File.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.Delete(context.Background(), p, res.File.ID, true); err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	if _, err := e.fs.Stat(context.Background(), res.File.Hash); !blob.IsNotFound(err) {
+		t.Fatalf("blob should be deleted after purge, got %v", err)
+	}
+}
+
+func TestInstantUpload(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	p := e.principal()
+	first := e.upload(t, p, "a.txt", "instant content")
+	other := e.principal()
+
+	// Foreign content cannot be claimed.
+	if _, err := e.svc.UploadExisting(context.Background(), InstantUploadRequest{
+		Principal: other, Name: "steal.txt", Hash: first.File.Hash, Size: first.File.Size,
+	}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for foreign content, got %v", err)
+	}
+
+	res, err := e.svc.UploadExisting(context.Background(), InstantUploadRequest{
+		Principal: p, Name: "b.txt", ContentType: "text/plain", Hash: first.File.Hash, Size: first.File.Size,
+	})
+	if err != nil {
+		t.Fatalf("instant upload: %v", err)
+	}
+	if !res.FileCreated || res.BlobCreated {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	dl, err := e.svc.Download(context.Background(), p, res.File.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dl.Body.Close() }()
+	got, _ := io.ReadAll(dl.Body)
+	if string(got) != "instant content" {
+		t.Fatalf("content = %q", got)
+	}
+
+	if _, err := e.svc.UploadExisting(context.Background(), InstantUploadRequest{
+		Principal: p, Name: "c.txt", Hash: first.File.Hash, Size: first.File.Size + 1,
+	}); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for size mismatch, got %v", err)
+	}
+
+	size, ok, err := e.svc.HasHash(context.Background(), p, first.File.Hash)
+	if err != nil || !ok || size != first.File.Size {
+		t.Fatalf("HasHash(owner) = %d %v %v", size, ok, err)
+	}
+	if _, ok, _ := e.svc.HasHash(context.Background(), other, first.File.Hash); ok {
+		t.Fatal("foreign owner should not see the hash")
+	}
+	admin := e.principal(auth.ScopeAdmin)
+	if _, ok, _ := e.svc.HasHash(context.Background(), admin, first.File.Hash); !ok {
+		t.Fatal("admin should see the global blob")
+	}
+}
+
+func TestQuotas(t *testing.T) {
+	t.Parallel()
+	t.Run("files per key", func(t *testing.T) {
+		e := newTestEnvWith(t, Options{QuotaFilesPerKey: 1})
+		p := e.principal()
+		e.upload(t, p, "a.txt", "one")
+		if _, err := e.svc.Upload(context.Background(), UploadRequest{
+			Principal: p, Name: "b.txt", Size: 3, Body: bytes.NewReader([]byte("two")),
+		}); !errors.Is(err, domain.ErrQuota) {
+			t.Fatalf("expected ErrQuota, got %v", err)
+		}
+	})
+	t.Run("bytes per key", func(t *testing.T) {
+		e := newTestEnvWith(t, Options{QuotaBytesPerKey: 10})
+		p := e.principal()
+		e.upload(t, p, "a.txt", "12345678")
+		if _, err := e.svc.Upload(context.Background(), UploadRequest{
+			Principal: p, Name: "b.txt", Size: 5, Body: bytes.NewReader([]byte("abcde")),
+		}); !errors.Is(err, domain.ErrQuota) {
+			t.Fatalf("expected ErrQuota, got %v", err)
+		}
+	})
+	t.Run("global storage", func(t *testing.T) {
+		e := newTestEnvWith(t, Options{QuotaStorageBytes: 100})
+		p := e.principal()
+		e.upload(t, p, "a.txt", string(bytes.Repeat([]byte("a"), 60)))
+		if _, err := e.svc.Upload(context.Background(), UploadRequest{
+			Principal: p, Name: "b.txt", Size: 60, Body: bytes.NewReader(bytes.Repeat([]byte("b"), 60)),
+		}); !errors.Is(err, domain.ErrQuota) {
+			t.Fatalf("expected ErrQuota, got %v", err)
+		}
+	})
+}
+
+func TestContentTypeAllowlist(t *testing.T) {
+	t.Parallel()
+	e := newTestEnvWith(t, Options{AllowedContentTypes: []string{"text/*"}})
+	p := e.principal()
+	if _, err := e.svc.Upload(context.Background(), UploadRequest{
+		Principal: p, Name: "a.txt", ContentType: "text/plain; charset=utf-8", Size: 2, Body: bytes.NewReader([]byte("ok")),
+	}); err != nil {
+		t.Fatalf("allowed upload: %v", err)
+	}
+	for _, ct := range []string{"image/png", ""} {
+		if _, err := e.svc.Upload(context.Background(), UploadRequest{
+			Principal: p, Name: "b.bin", ContentType: ct, Size: 2, Body: bytes.NewReader([]byte("no")),
+		}); !errors.Is(err, domain.ErrInvalid) {
+			t.Errorf("content type %q should be rejected, got %v", ct, err)
+		}
+	}
+	// Invalid allowlist configuration is rejected at construction time.
+	if _, err := New(Options{
+		Repository: newFakeRepo(), Blobs: e.fs, Spooler: e.fs, MaxUploadBytes: 1024,
+		AllowedContentTypes: []string{"not-a-type"},
+	}); err == nil {
+		t.Fatal("expected invalid allowlist to be rejected")
+	}
+}
+
+func TestBatchDelete(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	p := e.principal()
+	var ids []uuid.UUID
+	for i := 0; i < 3; i++ {
+		res := e.upload(t, p, "f.txt", string(rune('a'+i)))
+		ids = append(ids, res.File.ID)
+	}
+	res, err := e.svc.BatchDelete(context.Background(), p, ids[:2], false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Deleted) != 2 || len(res.Errors) != 0 {
+		t.Fatalf("batch delete = %+v", res)
+	}
+	active, _, _ := e.svc.List(context.Background(), p, domain.StateActive, 10, "")
+	if len(active) != 1 {
+		t.Fatalf("active = %d", len(active))
+	}
+	res, err = e.svc.BatchDelete(context.Background(), p, ids, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Deleted) != 3 {
+		t.Fatalf("purge all = %+v", res)
+	}
+	missing := uuid.New()
+	res, err = e.svc.BatchDelete(context.Background(), p, []uuid.UUID{missing}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Errors[missing] != "not found" {
+		t.Fatalf("missing id error = %q", res.Errors[missing])
+	}
+	if _, err := e.svc.BatchDelete(context.Background(), p, nil, false); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid, got %v", err)
+	}
+}
+
+func TestAuditEventsRecorded(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	p := e.principal()
+	res := e.upload(t, p, "a.txt", "audited")
+	dl, err := e.svc.Download(context.Background(), p, res.File.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dl.Body.Close()
+	if err := e.svc.Delete(context.Background(), p, res.File.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Restore(context.Background(), p, res.File.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.Delete(context.Background(), p, res.File.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	e.repo.mu.Lock()
+	audits := append([]domain.AuditEvent(nil), e.repo.audits...)
+	e.repo.mu.Unlock()
+
+	want := []string{domain.ActionFileUpload, domain.ActionFileDownload, domain.ActionFileDelete, domain.ActionFileRestore, domain.ActionFilePurge}
+	if len(audits) != len(want) {
+		t.Fatalf("audit count = %d, want %d: %+v", len(audits), len(want), audits)
+	}
+	for i, action := range want {
+		if audits[i].Action != action {
+			t.Errorf("audit[%d] = %s, want %s", i, audits[i].Action, action)
+		}
+		if audits[i].ActorKeyID != p.KeyID {
+			t.Errorf("audit[%d] actor = %s", i, audits[i].ActorKeyID)
+		}
+	}
+}
+
+func TestGCPurgesExpiredTrash(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	p := e.principal()
+	res := e.upload(t, p, "a.txt", "expire me")
+	if err := e.svc.Delete(context.Background(), p, res.File.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	e.now = e.now.Add(30 * 24 * time.Hour)
+	report, err := e.svc.GC(context.Background(), GCOptions{TrashRetention: 7 * 24 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.TrashPurged != 1 {
+		t.Fatalf("trash purged = %d", report.TrashPurged)
+	}
+	if _, err := e.fs.Stat(context.Background(), res.File.Hash); !blob.IsNotFound(err) {
+		t.Fatalf("blob should be purged, got %v", err)
+	}
+}
+
+func TestVerifyBlobs(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	p := e.principal()
+	first := e.upload(t, p, "a.txt", "verify a")
+	e.now = e.now.Add(time.Second)
+	second := e.upload(t, p, "b.txt", "verify bbb")
+
+	report, err := e.svc.VerifyBlobs(context.Background(), 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Checked != 2 || report.Failed != 0 || report.LastHash != nil {
+		t.Fatalf("report = %+v", report)
+	}
+	// Resume semantics: a limited run returns the last hash and continues next time.
+	report, err = e.svc.VerifyBlobs(context.Background(), 1, nil)
+	if err != nil || report.Checked != 1 || report.LastHash == nil {
+		t.Fatalf("limited report = %+v, %v", report, err)
+	}
+	if _, err := e.svc.VerifyBlobs(context.Background(), 1, report.LastHash); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt one blob payload; verification must report it.
+	hashes := []string{blob.HashHex(first.File.Hash), blob.HashHex(second.File.Hash)}
+	sort.Strings(hashes)
+	target := hashes[0]
+	path := e.dir + "/" + target[:2] + "/" + target[2:4] + "/" + target
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("X"), 49); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	report, err = e.svc.VerifyBlobs(context.Background(), 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Failed != 1 {
+		t.Fatalf("failed = %d, report = %+v", report.Failed, report)
+	}
+}
+
+func TestShareLifecycle(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	p := e.principal()
+	file := e.upload(t, p, "share.txt", "shared content").File
+
+	res, err := e.svc.CreateShare(context.Background(), CreateShareRequest{
+		Principal: p, FileID: file.ID, ExpiresIn: time.Hour, MaxDownloads: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateShare: %v", err)
+	}
+	if res.Token == "" || res.Share.TokenPrefix == "" || !strings.HasPrefix(res.Token, auth.ShareTokenPrefix) {
+		t.Fatalf("unexpected share result: %+v", res)
+	}
+
+	// HEAD does not consume the download budget.
+	head, err := e.svc.DownloadShared(context.Background(), res.Token, false)
+	if err != nil {
+		t.Fatalf("HEAD share: %v", err)
+	}
+	_ = head.Body.Close()
+	if head.Share.DownloadCount != 0 {
+		t.Fatalf("HEAD consumed budget: %+v", head.Share)
+	}
+
+	dl, err := e.svc.DownloadShared(context.Background(), res.Token, true)
+	if err != nil {
+		t.Fatalf("GET share: %v", err)
+	}
+	body, _ := io.ReadAll(dl.Body)
+	_ = dl.Body.Close()
+	if string(body) != "shared content" {
+		t.Fatalf("content = %q", body)
+	}
+	// Limit reached.
+	if _, err := e.svc.DownloadShared(context.Background(), res.Token, true); !errors.Is(err, domain.ErrGone) {
+		t.Fatalf("expected ErrGone, got %v", err)
+	}
+
+	shares, err := e.svc.ListShares(context.Background(), p, &file.ID, 10)
+	if err != nil || len(shares) != 1 {
+		t.Fatalf("list shares = %d, %v", len(shares), err)
+	}
+	if _, err := e.svc.RevokeShare(context.Background(), otherPrincipal(), res.Share.ID); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden revoke, got %v", err)
+	}
+	if _, err := e.svc.RevokeShare(context.Background(), p, res.Share.ID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if _, err := e.svc.DownloadShared(context.Background(), res.Token, false); !errors.Is(err, domain.ErrGone) {
+		t.Fatalf("revoked share should be gone, got %v", err)
+	}
+
+	// Share creation is owner-only and refuses recycle-bin files.
+	if _, err := e.svc.CreateShare(context.Background(), CreateShareRequest{
+		Principal: otherPrincipal(), FileID: file.ID,
+	}); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden, got %v", err)
+	}
+	if err := e.svc.Delete(context.Background(), p, file.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.CreateShare(context.Background(), CreateShareRequest{Principal: p, FileID: file.ID}); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("expected ErrConflict, got %v", err)
+	}
+}
+
+func TestShareExpiry(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	p := e.principal()
+	file := e.upload(t, p, "expire.txt", "expiring content").File
+	res, err := e.svc.CreateShare(context.Background(), CreateShareRequest{
+		Principal: p, FileID: file.ID, ExpiresIn: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.now = e.now.Add(2 * time.Hour)
+	if _, err := e.svc.DownloadShared(context.Background(), res.Token, true); !errors.Is(err, domain.ErrGone) {
+		t.Fatalf("expected ErrGone, got %v", err)
+	}
+	if _, err := e.svc.DownloadShared(context.Background(), "shr_not-a-token", false); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for bad token, got %v", err)
+	}
+}
+
+func otherPrincipal() auth.Principal {
+	return auth.Principal{KeyID: uuid.New(), Name: "other", Scopes: map[auth.Scope]bool{
+		auth.ScopeRead: true, auth.ScopeWrite: true,
+	}}
+}
+
+func TestBatchRestore(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	p := e.principal()
+	var ids []uuid.UUID
+	for i := 0; i < 2; i++ {
+		ids = append(ids, e.upload(t, p, "r.txt", string(rune('x'+i))).File.ID)
+	}
+	if _, err := e.svc.BatchDelete(context.Background(), p, ids, false); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.svc.BatchRestore(context.Background(), p, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Restored) != 2 || len(res.Errors) != 0 {
+		t.Fatalf("restore result = %+v", res)
+	}
+	active, _, _ := e.svc.List(context.Background(), p, domain.StateActive, 10, "")
+	if len(active) != 2 {
+		t.Fatalf("active = %d", len(active))
+	}
+	missing := uuid.New()
+	res, err = e.svc.BatchRestore(context.Background(), p, []uuid.UUID{missing})
+	if err != nil || res.Errors[missing] != "not found" {
+		t.Fatalf("missing restore = %+v, %v", res, err)
+	}
+	if _, err := e.svc.BatchRestore(context.Background(), p, nil); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid, got %v", err)
 	}
 }

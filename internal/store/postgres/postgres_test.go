@@ -134,6 +134,9 @@ func TestFileAndBlobLifecycle(t *testing.T) {
 	if meta.RefCount != 2 || meta.Codec != blob.CodecZstd {
 		t.Fatalf("blob meta = %+v", meta)
 	}
+	if stored, err := repo.StorageStats(ctx); err != nil || stored != blobMeta.StoredSize {
+		t.Fatalf("StorageStats = %d, %v", stored, err)
+	}
 
 	got, err := repo.GetFile(ctx, first.ID)
 	if err != nil {
@@ -144,40 +147,87 @@ func TestFileAndBlobLifecycle(t *testing.T) {
 	}
 
 	// Pagination.
-	files, cursor, err := repo.ListFiles(ctx, owner.ID, false, 1, "")
+	files, cursor, err := repo.ListFiles(ctx, owner.ID, false, domain.StateActive, 1, "")
 	if err != nil || len(files) != 1 || cursor == "" {
 		t.Fatalf("page 1 = %d %q %v", len(files), cursor, err)
 	}
 	if files[0].ID != second.ID {
 		t.Fatalf("newest first expected %s, got %s", second.ID, files[0].ID)
 	}
-	files, cursor, err = repo.ListFiles(ctx, owner.ID, false, 1, cursor)
+	files, cursor, err = repo.ListFiles(ctx, owner.ID, false, domain.StateActive, 1, cursor)
 	if err != nil || len(files) != 1 || cursor != "" {
 		t.Fatalf("page 2 = %d %q %v", len(files), cursor, err)
 	}
 
-	// Only the owner (or an admin) may delete.
 	stranger := createKey(t, repo)
-	if _, _, err := repo.DeleteFile(ctx, first.ID, stranger.ID, false); !errors.Is(err, domain.ErrForbidden) {
-		t.Fatalf("expected ErrForbidden, got %v", err)
+
+	// Recycle bin: soft delete keeps the blob, restore returns it to service.
+	deleted, err := repo.SoftDeleteFile(ctx, first.ID, owner.ID, false, time.Now().UTC())
+	if err != nil || deleted.DeletedAt == nil {
+		t.Fatalf("SoftDeleteFile = %+v, %v", deleted, err)
+	}
+	active, _, err := repo.ListFiles(ctx, owner.ID, false, domain.StateActive, 10, "")
+	if err != nil || len(active) != 1 {
+		t.Fatalf("active after soft delete = %d, %v", len(active), err)
+	}
+	trash, _, err := repo.ListFiles(ctx, owner.ID, false, domain.StateDeleted, 10, "")
+	if err != nil || len(trash) != 1 || trash[0].ID != first.ID {
+		t.Fatalf("trash = %+v, %v", trash, err)
+	}
+	if _, err := repo.GetFile(ctx, first.ID); err != nil {
+		t.Fatalf("trashed file metadata should exist: %v", err)
+	}
+	if _, err := repo.RestoreFile(ctx, first.ID, owner.ID, false); err != nil {
+		t.Fatalf("RestoreFile: %v", err)
+	}
+	if f, _ := repo.GetFile(ctx, first.ID); f.DeletedAt != nil {
+		t.Fatal("restored file still marked deleted")
 	}
 
-	_, orphaned, err := repo.DeleteFile(ctx, first.ID, owner.ID, false)
+	// Only the owner (or an admin) may purge.
+	if _, _, err := repo.PurgeFile(ctx, first.ID, stranger.ID, false); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden, got %v", err)
+	}
+	_, orphaned, err := repo.PurgeFile(ctx, first.ID, owner.ID, false)
 	if err != nil || orphaned {
-		t.Fatalf("DeleteFile first = orphaned %v, err %v", orphaned, err)
+		t.Fatalf("PurgeFile first = orphaned %v, err %v", orphaned, err)
 	}
 	if _, err := repo.GetBlob(ctx, hash); err != nil {
 		t.Fatalf("blob should still exist: %v", err)
 	}
-	_, orphaned, err = repo.DeleteFile(ctx, second.ID, stranger.ID, true)
+	_, orphaned, err = repo.PurgeFile(ctx, second.ID, stranger.ID, true)
 	if err != nil || !orphaned {
-		t.Fatalf("admin delete = orphaned %v, err %v", orphaned, err)
+		t.Fatalf("admin purge = orphaned %v, err %v", orphaned, err)
 	}
 	if _, err := repo.GetBlob(ctx, hash); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("blob row should be gone, got %v", err)
 	}
 	if _, err := repo.GetFile(ctx, second.ID); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	// Recycle-bin expiry is reported for GC.
+	expiredFile := domain.File{ID: uuid.New(), OwnerID: owner.ID, Name: "old.txt", ContentType: "text/plain", Size: int64(len(content)), Hash: hash, CreatedAt: now}
+	expiredHash := sha256.Sum256([]byte("trash"))
+	expiredFile.Hash = expiredHash
+	if err := repo.CreateFile(ctx, expiredFile, domain.Blob{Hash: expiredHash, Size: expiredFile.Size, StoredSize: 60, Codec: blob.CodecRaw}); err != nil {
+		t.Fatal(err)
+	}
+	oldDelete := time.Now().UTC().Add(-48 * time.Hour)
+	if _, err := repo.SoftDeleteFile(ctx, expiredFile.ID, owner.ID, false, oldDelete); err != nil {
+		t.Fatal(err)
+	}
+	expired, err := repo.ListExpiredDeleted(ctx, time.Now().UTC().Add(-24*time.Hour), 10)
+	if err != nil || len(expired) != 1 || expired[0].ID != expiredFile.ID {
+		t.Fatalf("expired = %+v, %v", expired, err)
+	}
+	if _, _, err := repo.PurgeFile(ctx, expiredFile.ID, uuid.Nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	fileCount, byteCount, err := repo.OwnerUsage(ctx, owner.ID)
+	if err != nil || fileCount != 0 || byteCount != 0 {
+		t.Fatalf("OwnerUsage = %d %d %v", fileCount, byteCount, err)
 	}
 
 	// Unreferenced rows are reported for GC.
@@ -196,8 +246,79 @@ func TestFileAndBlobLifecycle(t *testing.T) {
 	}
 
 	st, err := repo.Stats(ctx)
-	if err != nil || st.Files != 0 {
+	if err != nil || st.ActiveFiles != 0 || st.DeletedFiles != 0 || st.BlobRows != 0 {
 		t.Fatalf("stats = %+v, %v", st, err)
+	}
+	if stored, err := repo.StorageStats(ctx); err != nil || stored != 0 {
+		t.Fatalf("StorageStats after cleanup = %d, %v", stored, err)
+	}
+}
+
+func TestAuditEvents(t *testing.T) {
+	pool := testPool(t)
+	repo := New(pool)
+	ctx := context.Background()
+	owner := createKey(t, repo)
+	other := createKey(t, repo)
+	hash := sha256.Sum256([]byte("audited"))
+
+	events := []domain.AuditEvent{
+		{ActorKeyID: owner.ID, Action: domain.ActionFileUpload, Outcome: "success", FileID: uuid.New(), Hash: &hash, Size: 7, RequestID: "req-1", RemoteAddr: "127.0.0.1"},
+		{ActorKeyID: owner.ID, Action: domain.ActionFileDelete, Outcome: "success"},
+		{ActorKeyID: other.ID, Action: domain.ActionFileDownload, Outcome: "success"},
+		{Action: domain.ActionFilePurge, Outcome: "expired"},
+	}
+	for _, ev := range events {
+		if err := repo.RecordAudit(ctx, ev); err != nil {
+			t.Fatalf("RecordAudit: %v", err)
+		}
+	}
+	all, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10})
+	if err != nil || len(all) != len(events) {
+		t.Fatalf("ListAudit = %d, %v", len(all), err)
+	}
+	if all[0].Action != domain.ActionFilePurge || all[0].ActorKeyID != uuid.Nil {
+		t.Fatalf("newest event = %+v", all[0])
+	}
+	if all[3].Hash == nil || *all[3].Hash != hash || all[3].RequestID != "req-1" {
+		t.Fatalf("hash/request metadata lost: %+v", all[3])
+	}
+	filtered, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, Action: domain.ActionFileUpload})
+	if err != nil || len(filtered) != 1 {
+		t.Fatalf("action filter = %d, %v", len(filtered), err)
+	}
+	byActor, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, ActorKeyID: other.ID})
+	if err != nil || len(byActor) != 1 || byActor[0].Action != domain.ActionFileDownload {
+		t.Fatalf("actor filter = %+v, %v", byActor, err)
+	}
+	// File, hash and time-range filters.
+	fileID := events[0].FileID
+	byFile, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, FileID: fileID})
+	if err != nil || len(byFile) != 1 || byFile[0].FileID != fileID {
+		t.Fatalf("file filter = %+v, %v", byFile, err)
+	}
+	byHash, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, Hash: &hash})
+	if err != nil || len(byHash) != 1 {
+		t.Fatalf("hash filter = %+v, %v", byHash, err)
+	}
+	past := time.Now().UTC().Add(-time.Hour)
+	future := time.Now().UTC().Add(time.Hour)
+	recent, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, After: &past})
+	if err != nil || len(recent) != len(events) {
+		t.Fatalf("after filter = %d, %v", len(recent), err)
+	}
+	beforeFuture, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, Before: &future})
+	if err != nil || len(beforeFuture) != len(events) {
+		t.Fatalf("before filter = %d, %v", len(beforeFuture), err)
+	}
+	ancient, err := repo.ListAudit(ctx, domain.AuditQuery{Limit: 10, Before: &past})
+	if err != nil || len(ancient) != 0 {
+		t.Fatalf("old time filter = %d, %v", len(ancient), err)
+	}
+
+	pruned, err := repo.PruneAudit(ctx, time.Now().UTC().Add(time.Hour))
+	if err != nil || pruned != int64(len(events)) {
+		t.Fatalf("PruneAudit = %d, %v", pruned, err)
 	}
 }
 
@@ -250,5 +371,79 @@ func TestMigrateTwiceIsIdempotent(t *testing.T) {
 	}
 	if len(applied) != 0 {
 		t.Fatalf("expected no migrations on second run, got %v", applied)
+	}
+}
+
+func TestShares(t *testing.T) {
+	pool := testPool(t)
+	repo := New(pool)
+	ctx := context.Background()
+	owner := createKey(t, repo)
+	other := createKey(t, repo)
+
+	content := []byte("share me")
+	hash := sha256.Sum256(content)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	file := domain.File{ID: uuid.New(), OwnerID: owner.ID, Name: "share.txt", ContentType: "text/plain", Size: int64(len(content)), Hash: hash, CreatedAt: now}
+	if err := repo.CreateFile(ctx, file, domain.Blob{Hash: hash, Size: file.Size, StoredSize: 60, Codec: blob.CodecZstd}); err != nil {
+		t.Fatal(err)
+	}
+
+	token, tokenHash, prefix, err := auth.GenerateShareToken()
+	if err != nil || token == "" {
+		t.Fatalf("GenerateShareToken: %v", err)
+	}
+	expires := now.Add(time.Hour)
+	share := domain.Share{
+		ID: uuid.New(), FileID: file.ID, OwnerID: owner.ID, TokenPrefix: prefix,
+		TokenHash: tokenHash, ExpiresAt: &expires, MaxDownloads: 1, CreatedAt: now,
+	}
+	if err := repo.CreateShare(ctx, share); err != nil {
+		t.Fatalf("CreateShare: %v", err)
+	}
+
+	shares, err := repo.ListShares(ctx, owner.ID, false, &file.ID, 10)
+	if err != nil || len(shares) != 1 || shares[0].ID != share.ID {
+		t.Fatalf("ListShares = %+v, %v", shares, err)
+	}
+	if shares, _ := repo.ListShares(ctx, other.ID, false, nil, 10); len(shares) != 0 {
+		t.Fatalf("foreign owner sees shares: %+v", shares)
+	}
+	if shares, _ := repo.ListShares(ctx, other.ID, true, nil, 10); len(shares) != 1 {
+		t.Fatalf("admin listing = %+v", shares)
+	}
+
+	gotShare, gotFile, err := repo.GetShareByTokenHash(ctx, auth.HashToken(token))
+	if err != nil {
+		t.Fatalf("GetShareByTokenHash: %v", err)
+	}
+	if gotShare.ID != share.ID || gotFile.ID != file.ID {
+		t.Fatalf("resolved share/file = %+v %+v", gotShare, gotFile)
+	}
+
+	if ok, err := repo.ConsumeShareDownload(ctx, share.ID, now); err != nil || !ok {
+		t.Fatalf("first consume = %v, %v", ok, err)
+	}
+	if ok, err := repo.ConsumeShareDownload(ctx, share.ID, now); err != nil || ok {
+		t.Fatalf("second consume should fail, got %v, %v", ok, err)
+	}
+
+	if _, err := repo.RevokeShare(ctx, share.ID, other.ID, false, now); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden, got %v", err)
+	}
+	revoked, err := repo.RevokeShare(ctx, share.ID, owner.ID, false, now)
+	if err != nil || revoked.RevokedAt == nil {
+		t.Fatalf("RevokeShare = %+v, %v", revoked, err)
+	}
+	if revoked.Active(now) {
+		t.Fatal("revoked share should be inactive")
+	}
+
+	// Soft-deleted files are not resolvable through share links.
+	if _, err := repo.SoftDeleteFile(ctx, file.ID, owner.ID, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := repo.GetShareByTokenHash(ctx, auth.HashToken(token)); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after soft delete, got %v", err)
 	}
 }

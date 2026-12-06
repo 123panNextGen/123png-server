@@ -42,3 +42,16 @@ func TestETag(t *testing.T) {
 		t.Fatalf("ETag = %s", got)
 	}
 }
+
+func TestParseFileState(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]FileState{"": StateActive, "active": StateActive, "DELETED": StateDeleted, "all": StateAll} {
+		got, err := ParseFileState(in)
+		if err != nil || got != want {
+			t.Errorf("ParseFileState(%q) = %q, %v", in, got, err)
+		}
+	}
+	if _, err := ParseFileState("bogus"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid, got %v", err)
+	}
+}

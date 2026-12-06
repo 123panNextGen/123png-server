@@ -104,8 +104,13 @@ type Store interface {
 	FindAPIKey(ctx context.Context, hash [32]byte) (Key, error)
 }
 
-// TokenPrefix is prepended to every generated token.
-const TokenPrefix = "pnk_"
+// Token prefixes for generated secrets.
+const (
+	// TokenPrefix is prepended to API keys.
+	TokenPrefix = "pnk_"
+	// ShareTokenPrefix is prepended to public share tokens.
+	ShareTokenPrefix = "shr_"
+)
 
 // tokenBytes is the amount of entropy in a token (256 bits).
 const tokenBytes = 32
@@ -113,14 +118,25 @@ const tokenBytes = 32
 // GenerateToken returns a new API token, its SHA-256 hash and a display prefix.
 // The plaintext token is never persisted.
 func GenerateToken() (token string, hash [32]byte, prefix string, err error) {
+	return GenerateTokenWithPrefix(TokenPrefix)
+}
+
+// GenerateShareToken returns a new public share token, its SHA-256 hash and a
+// display prefix.
+func GenerateShareToken() (token string, hash [32]byte, prefix string, err error) {
+	return GenerateTokenWithPrefix(ShareTokenPrefix)
+}
+
+// GenerateTokenWithPrefix generates a token with the given prefix.
+func GenerateTokenWithPrefix(tokenPrefix string) (token string, hash [32]byte, prefix string, err error) {
 	buf := make([]byte, tokenBytes)
 	if _, err = rand.Read(buf); err != nil {
 		return "", [32]byte{}, "", fmt.Errorf("generate token: %w", err)
 	}
 	secret := base64.RawURLEncoding.EncodeToString(buf)
-	token = TokenPrefix + secret
+	token = tokenPrefix + secret
 	hash = sha256.Sum256([]byte(token))
-	prefix = token[:len(TokenPrefix)+8]
+	prefix = token[:len(tokenPrefix)+8]
 	return token, hash, prefix, nil
 }
 
@@ -131,10 +147,15 @@ func HashToken(token string) [32]byte {
 
 // ValidTokenShape performs a cheap syntactic check before hitting the store.
 func ValidTokenShape(token string) bool {
-	if !strings.HasPrefix(token, TokenPrefix) || len(token) != len(TokenPrefix)+base64.RawURLEncoding.EncodedLen(tokenBytes) {
+	return ValidTokenShapeWithPrefix(token, TokenPrefix)
+}
+
+// ValidTokenShapeWithPrefix checks a token against an expected prefix.
+func ValidTokenShapeWithPrefix(token, prefix string) bool {
+	if !strings.HasPrefix(token, prefix) || len(token) != len(prefix)+base64.RawURLEncoding.EncodedLen(tokenBytes) {
 		return false
 	}
-	_, err := base64.RawURLEncoding.DecodeString(token[len(TokenPrefix):])
+	_, err := base64.RawURLEncoding.DecodeString(token[len(prefix):])
 	return err == nil
 }
 

@@ -22,6 +22,12 @@ var (
 	ErrDuplicate = errors.New("duplicate")
 	ErrInvalid   = errors.New("invalid")
 	ErrTooLarge  = errors.New("too large")
+	// ErrQuota indicates that a per-key or global storage quota was exceeded.
+	ErrQuota = errors.New("quota exceeded")
+	// ErrGone indicates a share link that existed but is expired, revoked or
+	// exhausted. It is distinct from ErrNotFound so token holders get a useful
+	// 410 response without revealing other content.
+	ErrGone = errors.New("gone")
 )
 
 // File is a logical file entry. Multiple files may reference the same Blob.
@@ -33,10 +39,41 @@ type File struct {
 	Size        int64
 	Hash        [32]byte
 	CreatedAt   time.Time
+	// DeletedAt is set when the file is in the recycle bin (soft deleted).
+	DeletedAt *time.Time
 }
 
 // ETag returns a strong entity tag derived from the content hash.
 func (f File) ETag() string { return `"` + blob.HashHex(f.Hash) + `"` }
+
+// FileState selects which lifecycle states a listing returns.
+type FileState string
+
+// Supported file listing states.
+const (
+	StateActive  FileState = "active"
+	StateDeleted FileState = "deleted"
+	StateAll     FileState = "all"
+)
+
+// Valid reports whether s is a supported listing state.
+func (s FileState) Valid() bool {
+	return s == StateActive || s == StateDeleted || s == StateAll
+}
+
+// ParseFileState parses a query parameter value, defaulting to StateActive.
+func ParseFileState(v string) (FileState, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", string(StateActive):
+		return StateActive, nil
+	case string(StateDeleted):
+		return StateDeleted, nil
+	case string(StateAll):
+		return StateAll, nil
+	default:
+		return "", fmt.Errorf("%w: state must be active, deleted or all", ErrInvalid)
+	}
+}
 
 // Blob is the database metadata for a content-addressed blob.
 type Blob struct {
@@ -46,6 +83,75 @@ type Blob struct {
 	Codec      blob.Codec
 	RefCount   int
 	CreatedAt  time.Time
+}
+
+// Audit actions recorded by the service.
+const (
+	ActionFileUpload    = "file.upload"
+	ActionFileInstant   = "file.instant"
+	ActionFileDownload  = "file.download"
+	ActionFileDelete    = "file.delete"
+	ActionFileRestore   = "file.restore"
+	ActionFilePurge     = "file.purge"
+	ActionShareCreate   = "share.create"
+	ActionShareRevoke   = "share.revoke"
+	ActionShareDownload = "share.download"
+)
+
+// Share is a signed public link to a file. Only the hash of the bearer token
+// is persisted; the plaintext token is returned once at creation time.
+type Share struct {
+	ID          uuid.UUID
+	FileID      uuid.UUID
+	OwnerID     uuid.UUID
+	TokenPrefix string
+	// TokenHash is the SHA-256 of the plaintext token. It is populated by the
+	// service for persistence and never exposed by the API.
+	TokenHash     [32]byte
+	ExpiresAt     *time.Time
+	MaxDownloads  int64
+	DownloadCount int64
+	CreatedAt     time.Time
+	RevokedAt     *time.Time
+}
+
+// Active reports whether the share may serve a download at now.
+func (s Share) Active(now time.Time) bool {
+	if s.RevokedAt != nil {
+		return false
+	}
+	if s.ExpiresAt != nil && !now.Before(*s.ExpiresAt) {
+		return false
+	}
+	if s.MaxDownloads > 0 && s.DownloadCount >= s.MaxDownloads {
+		return false
+	}
+	return true
+}
+
+// AuditEvent is an append-only security/operations record.
+type AuditEvent struct {
+	ID         int64
+	ActorKeyID uuid.UUID // uuid.Nil for system actions
+	Action     string
+	Outcome    string
+	FileID     uuid.UUID // uuid.Nil when not applicable
+	Hash       *[32]byte
+	Size       int64
+	RequestID  string
+	RemoteAddr string
+	CreatedAt  time.Time
+}
+
+// AuditQuery filters audit event listings. Zero values mean "no filter".
+type AuditQuery struct {
+	Limit      int
+	After      *time.Time // inclusive lower bound on created_at
+	Before     *time.Time // exclusive upper bound on created_at
+	Action     string
+	ActorKeyID uuid.UUID
+	FileID     uuid.UUID
+	Hash       *[32]byte
 }
 
 // EncodeCursor serialises a keyset pagination position.

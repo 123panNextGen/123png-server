@@ -164,3 +164,46 @@ func TestRedacted(t *testing.T) {
 		t.Fatal("Redacted must not mutate the original")
 	}
 }
+
+func TestTLSAndAllowlistValidation(t *testing.T) {
+	t.Parallel()
+	base := map[string]string{"DATABASE_URL": "postgres://db/app", "STORAGE_DIR": "/data"}
+
+	cases := []struct {
+		name string
+		env  map[string]string
+		ok   bool
+	}{
+		{"tls pair", map[string]string{"HTTP_TLS_CERT": "/c.pem", "HTTP_TLS_KEY": "/k.pem"}, true},
+		{"tls cert only", map[string]string{"HTTP_TLS_CERT": "/c.pem"}, false},
+		{"allowlist exact", map[string]string{"UPLOAD_CONTENT_TYPE_ALLOWLIST": "text/plain,application/pdf"}, true},
+		{"allowlist wildcard", map[string]string{"UPLOAD_CONTENT_TYPE_ALLOWLIST": "image/*,video/*"}, true},
+		{"allowlist invalid", map[string]string{"UPLOAD_CONTENT_TYPE_ALLOWLIST": "not-a-type"}, false},
+		{"negative quota", map[string]string{"QUOTA_MAX_STORAGE_BYTES": "-1"}, false},
+		{"zero verify limit", map[string]string{"STORAGE_VERIFY_LIMIT": "0"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := make(map[string]string)
+			for k, v := range base {
+				env[k] = v
+			}
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			cfg, err := LoadFrom(lookupFrom(env))
+			if tc.ok && err != nil {
+				t.Fatalf("expected valid config, got %v", err)
+			}
+			if !tc.ok {
+				if err == nil {
+					t.Fatal("expected validation error")
+				}
+				return
+			}
+			if env["UPLOAD_CONTENT_TYPE_ALLOWLIST"] != "" && len(cfg.Upload.AllowedContentTypes) == 0 {
+				t.Fatal("allowlist was not parsed")
+			}
+		})
+	}
+}
