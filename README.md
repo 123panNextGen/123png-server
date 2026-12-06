@@ -1,31 +1,36 @@
 # 123png-server
 
-新一代云端存储解决方案的服务端。基于 Go + PostgreSQL，提供**内容寻址去重**、**zstd 压缩**、**流式上传下载**的 HTTP 存储服务。
+新一代云端存储解决方案的服务端。基于 Go + PostgreSQL，提供**内容寻址去重**、**zstd 压缩**、**流式上传下载**、**回收站**与**审计日志**的 HTTP 存储服务。
 
 [![CI](https://github.com/123panNextGen/123png-server/actions/workflows/ci.yml/badge.svg)](https://github.com/123panNextGen/123png-server/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)](go.mod)
 
-> 当前版本为 `v0.x` 基础框架：核心上传/下载/删除/去重、鉴权、限流、可观测性、迁移、GC、CLI、CI/CD 均已实现并通过端到端测试。未实现的能力见 [TODO.md](TODO.md)。
+> 当前版本为 `v0.2`：在 `v0.1` 基础框架上补齐了 Range 下载、秒传、回收站、批量操作、配额、审计日志、直接 TLS、后台完整性校验、MIME 白名单与备份/恢复工具。剩余路线见 [TODO.md](TODO.md)。
 
 ## 特性
 
 - **内容去重**：以明文 SHA-256 为内容地址，相同内容在磁盘与数据库中只保存一份；文件记录与物理 Blob 分离，删除最后一个引用时才回收数据。
-- **自适应压缩**：默认 zstd（级别可配），压缩无收益或小于阈值时自动回退为原文存储；每个 Blob 自带描述头，读取不依赖数据库即可自解释。
-- **可靠写入**：上传全程流式落盘（不占用大内存）、临时文件 + `fsync` + 原子 rename；读路径校验头部与内容哈希；后台/CLI GC 回收崩溃残留与无引用数据（带保护窗口）。
-- **安全默认**：仅保存 API Key 的 SHA-256（明文只出现一次）、`crypto/rand` 生成、常量时间比较、最小作用域、按 Key 令牌桶限流、上传体积/文件名/媒体类型校验、请求 ID 全链路、结构化日志不打印敏感内容。
-- **可观测**：`/healthz`、`/readyz`、Prometheus `/metrics`（HTTP 与存储业务指标）、JSON 访问日志。
-- **可运维**：内嵌版本化迁移（并发安全）、`admin` CLI（建/列/吊销 Key、GC、统计、完整性校验、清理临时文件）、优雅停机。
-- **工程化**：`make` 构建/测试/基准/lint，CI 覆盖 lint、`-race` 单测、真实 PostgreSQL 集成测试、端到端 smoke、`govulncheck`、镜像构建；打 tag 自动发布多平台二进制与 GHCR 镜像。
+- **秒传**：`HEAD /api/v1/blobs/{hash}` 预检 + `POST /api/v1/files/instant` 直接创建文件记录。仅允许对**自己已拥有**的内容秒传，避免跨租户探测/窃取。
+- **自适应压缩**：默认 zstd（级别可配），压缩无收益或小于阈值时自动回退为原文；每个 Blob 自带描述头。
+- **Range 下载**：支持单段 `Range`（含后缀范围）、`If-Range`、`206/416`，raw Blob 直接 seek，zstd Blob 流式跳过。
+- **可靠写入**：上传全程流式落盘、临时文件 + `fsync` + 原子 rename；读取校验头部，离线 `verify` 校验全量哈希；GC 回收崩溃残留与无引用数据（带保护窗口）。
+- **回收站**：软删除默认保留 `STORAGE_TRASH_RETENTION`（默认 7 天），可随时 `restore`，支持 `purge` 立即物理删除与批量删除；GC 到期自动清空。
+- **审计日志**：上传/秒传/下载/删除/恢复/清除均落库（actor、文件、哈希、大小、request id、来源 IP），`admin audit` 可检索，按 `AUDIT_RETENTION` 自动裁剪。
+- **配额**：按 Key 的文件数/字节数配额与全局存储上限（0 表示不限制），超限返回 `507`。
+- **安全默认**：仅存 API Key 的 SHA-256（明文只出现一次）、`crypto/rand`、常量时间比较、作用域、按 Key 令牌桶限流、文件名/媒体类型白名单/大小校验、结构化日志脱敏。
+- **可观测**：`/healthz`、`/readyz`、Prometheus `/metrics`（HTTP、上传/下载、GC、完整性校验），后台定期抽样校验 Blob。
+- **可运维**：内嵌迁移（含回收站/审计）、`admin` CLI（Key、GC、审计、统计、校验、临时文件）、优雅停机、可选直接 TLS。
+- **工程化**：`make` 构建/测试/基准/lint；CI 覆盖 lint、`-race` 单测、真实 PostgreSQL 集成测试、端到端 smoke、`govulncheck`、镜像构建；tag 自动发布多平台二进制与 GHCR 镜像。
 
 ## 架构
 
 ```
                     ┌──────────────────────────── 123png-server ───────────────────────────┐
- Client ──HTTPS──▶  │  reverse proxy (TLS)  ──▶  HTTP API ──▶ service ──┬──▶ PostgreSQL     │
-                    │                        auth / rate limit        │    (元数据/引用计数) │
-                    │                        metrics / logging         └──▶ 本地 Blob Store   │
-                    └──────────────────────────────────────────────────────────────────────┘
+ Client ──HTTPS──▶  │  reverse proxy (可选)  ──▶  HTTP API ──▶ service ──┬──▶ PostgreSQL     │
+                    │                  auth / rate limit / audit       │  (元数据/回收站/   │
+                    │                  metrics / logging                │   引用计数/审计)   │
+                    └───────────────────────────────────────────────────┴──▶ 本地 Blob Store  │
                                                               content-addressed + zstd
 ```
 
@@ -56,73 +61,78 @@ curl -sS -X POST http://127.0.0.1:8080/api/v1/files \
 ### 本地运行
 
 ```bash
-# 1. 准备数据库与存储目录
 createdb 123png
 export DATABASE_URL='postgres://127.0.0.1:5432/123png?sslmode=disable'
 export STORAGE_DIR=./data/blobs
 
-# 2. 构建并初始化
 make build
 ./bin/admin migrate
 ./bin/admin create-key -name local -scopes read,write
-
-# 3. 启动
 ./bin/123png-server
 ```
-
-> 兼容性说明：服务默认以 JSON 输出日志，`HTTP_ADDR` 默认 `:8080`。
 
 ## API 一览
 
 | 方法 | 路径 | 作用域 | 说明 |
 | --- | --- | --- | --- |
 | `POST` | `/api/v1/files` | `write` | 上传原始字节流，`X-File-Name` 指定文件名 |
-| `GET` | `/api/v1/files` | `read` | 分页列出文件（`limit`、`cursor`） |
+| `POST` | `/api/v1/files/instant` | `write` | 秒传：为自己已拥有的 hash 新建文件记录 |
+| `POST` | `/api/v1/files/batch-delete` | `write` | 批量软删除/清除（≤1000 个） |
+| `GET` | `/api/v1/files?state=active\|deleted\|all` | `read` | 分页列出（`limit`、`cursor`） |
 | `GET` | `/api/v1/files/{id}` | `read` | 文件元数据 |
-| `GET` | `/api/v1/files/{id}/content` | `read` | 下载内容，支持 `ETag`/`If-None-Match` 与 `HEAD` |
-| `DELETE` | `/api/v1/files/{id}` | `write` | 删除文件（最后一个引用触发 Blob 回收） |
+| `GET` | `/api/v1/files/{id}/content` | `read` | 下载内容，支持 `ETag`/`If-None-Match`/`Range`/`HEAD` |
+| `POST` | `/api/v1/files/{id}/restore` | `write` | 从回收站恢复 |
+| `DELETE` | `/api/v1/files/{id}[?purge=true]` | `write` | 软删除或立即清除 |
+| `GET`/`HEAD` | `/api/v1/blobs/{hash}` | `read` | 秒传预检（仅限自己拥有的内容） |
 | `GET` | `/api/v1/whoami` | `read` | 当前 Key 信息 |
 | `GET` | `/healthz` `/readyz` `/metrics` | - | 存活/就绪/指标 |
 
 认证：`Authorization: Bearer <token>` 或 `X-API-Key: <token>`。
-完整请求/响应、错误码与分页约定见 [docs/api.md](docs/api.md)。
+完整请求/响应、错误码、Range 与回收站语义见 [docs/api.md](docs/api.md)。
 
 ## 配置
 
-全部通过环境变量注入，**无内置密钥**。必填项：
+全部通过环境变量注入，**无内置密钥**；格式错误会阻止启动。必填项：
 
 | 变量 | 说明 |
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL 连接串（生产环境务必使用 `sslmode=require` 或 `verify-full`） |
 | `STORAGE_DIR` | Blob 存储根目录（需可写，建议独立磁盘/卷） |
 
-常用项：`HTTP_ADDR`、`MAX_UPLOAD_BYTES`、`STORAGE_COMPRESSION`、`STORAGE_ZSTD_LEVEL`、`AUTH_RATE_LIMIT_RPS`、`LOG_LEVEL`。完整列表、默认值与调优建议见 [docs/configuration.md](docs/configuration.md)。
+常用项：`HTTP_ADDR`、`HTTP_TLS_CERT`/`HTTP_TLS_KEY`、`MAX_UPLOAD_BYTES`、`STORAGE_COMPRESSION`、`STORAGE_TRASH_RETENTION`、`STORAGE_VERIFY_INTERVAL`、`QUOTA_MAX_*`、`UPLOAD_CONTENT_TYPE_ALLOWLIST`、`AUTH_RATE_LIMIT_RPS`、`LOG_LEVEL`。完整列表与调优建议见 [docs/configuration.md](docs/configuration.md)。
 
 ## 开发
 
 ```bash
-make help              # 查看全部目标
-make build             # 构建 bin/123png-server 与 bin/admin
+make help              # 全部目标
+make build             # bin/123png-server 与 bin/admin
 make test              # 单元测试
 make test-race         # 竞态检测（并发改动必须执行）
 make cover             # 覆盖率
-make bench             # 基准测试（Blob/去重路径）
+make bench             # 基准测试
 make lint              # golangci-lint（make tools 安装）
 make vuln              # govulncheck
 make docker            # 构建镜像
 ```
 
-集成测试需要一个可用的 PostgreSQL：
+集成测试需要 PostgreSQL：
 
 ```bash
 export TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/testdb?sslmode=disable'
 go test -race ./...
 ```
 
-端到端 smoke（需要已启动的服务与 token）：
+端到端 smoke（需要已启动的服务与 token；建议使用无 `admin` 作用域的 Key）：
 
 ```bash
 BASE_URL=http://127.0.0.1:8080 TOKEN=pnk_... make smoke
+```
+
+备份与恢复：
+
+```bash
+DATABASE_URL=... STORAGE_DIR=/data/blobs BACKUP_DIR=/backups ./scripts/backup.sh
+DATABASE_URL=... STORAGE_DIR=/data/blobs ./scripts/restore.sh /backups/<ts> --force
 ```
 
 CI/CD 说明见 [docs/ci-cd.md](docs/ci-cd.md)。
@@ -132,24 +142,25 @@ CI/CD 说明见 [docs/ci-cd.md](docs/ci-cd.md)。
 ```
 cmd/
   123png-server/      # HTTP 服务入口
-  admin/              # 运维 CLI（迁移/Key/GC/校验）
+  admin/              # 运维 CLI（迁移/Key/GC/审计/校验）
 internal/
-  api/                # 路由、处理器、错误映射
+  api/                # 路由、处理器、Range、错误映射
   auth/               # API Key、作用域、TTL 缓存
   config/             # 环境变量解析与校验（失败即报错）
   db/                 # 连接池、内嵌迁移执行器
-  domain/             # 领域类型、游标、哨兵错误
-  httpserver/         # 请求 ID、恢复、访问日志、指标中间件
+  domain/             # 领域类型、游标、审计事件、哨兵错误
+  httpserver/         # 请求 ID/元数据、恢复、访问日志、指标中间件
   logging/            # slog 初始化
   metrics/            # 零依赖 Prometheus 文本暴露
   ratelimit/          # 按 Key 令牌桶
-  service/            # 上传/下载/删除/GC 用例
+  reqmeta/            # 请求元数据上下文（审计关联）
+  service/            # 上传/秒传/下载/删除/恢复/GC/校验用例
   storage/blob/       # 内容寻址 Blob 存储（原子写、zstd、校验）
-  store/postgres/     # 元数据仓储（引用计数、分页、事务）
+  store/postgres/     # 元数据仓储（引用计数、回收站、审计、分页）
   version/            # 构建信息
 migrations 内嵌于 internal/db/migrations/
 docs/                 # 架构、存储、API、配置、运维、CI/CD
-scripts/              # 容器入口、smoke 测试
+scripts/              # 容器入口、smoke、备份/恢复
 ```
 
 ## 文档
@@ -158,15 +169,16 @@ scripts/              # 容器入口、smoke 测试
 - [存储与去重设计](docs/storage.md)
 - [HTTP API](docs/api.md)
 - [配置参考](docs/configuration.md)
-- [运维手册](docs/operations.md)
+- [运维手册（含备份/恢复）](docs/operations.md)
 - [CI/CD](docs/ci-cd.md)
 - [路线图 / TODO](TODO.md)
 
 ## 安全说明（摘要）
 
-- 服务不内置 TLS：必须部署在 TLS 反向代理之后，或仅在可信内网使用。
+- 服务不强制内置 TLS：可配置 `HTTP_TLS_CERT`/`HTTP_TLS_KEY` 直接启用（最低 TLS 1.2），或部署在反向代理之后。
 - 数据静态加密尚未实现（见 TODO）；请依赖磁盘/卷加密（LUKS、云盘加密）。
-- 去重是全局的（跨 Key），响应会暴露“该内容是否已存在”这一信息；多租户场景需改为租户内去重或客户端加密后再上传。
+- 去重是全局的，但**秒传与 hash 预检仅对已拥有该内容的 Key 可见**；正常上传仍会返回 `deduplicated`，多租户场景建议改为租户内去重或客户端加密（见 TODO）。
+- 审计日志记录操作元数据，不记录文件内容与 token。
 - 不要提交 `.env`、证书或真实 token；Key 明文只输出一次，服务端仅存哈希。
 
 ## 许可证

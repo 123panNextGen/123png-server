@@ -10,7 +10,7 @@ Internet ──TLS──▶ Caddy/Nginx（限流、超时、请求体限制）�
                                                               └──▶ 本地数据卷（加密盘）
 ```
 
-- 服务本身不终止 TLS，必须由反向代理完成；后端仅监听回环/内网地址。
+- 推荐由反向代理终止 TLS（后端仅监听回环/内网）；也可通过 `HTTP_TLS_CERT`/`HTTP_TLS_KEY` 让服务直接启用 HTTPS（最低 TLS 1.2）。
 - 数据库连接生产环境使用 `sslmode=verify-full`。
 - 数据卷启用磁盘加密（LUKS/云盘加密），静态加密能力见 TODO。
 
@@ -54,8 +54,9 @@ storage.example.com {
 | 列出 Key | `admin list-keys`（仅显示 prefix，不含明文） |
 | 吊销 Key | `admin revoke-key -id <uuid>` |
 | 容量统计 | `admin stats`（文件数、Blob 行、逻辑/物理字节） |
-| 垃圾回收 | `admin gc -dry-run` 预览；`admin gc -retention 1h` 执行 |
-| 完整性校验 | `admin verify -limit 1000`（全量可省略 `-limit`，耗时与数据量成正比） |
+| 垃圾回收 | `admin gc -dry-run` 预览；`admin gc -retention 1h -trash-retention 168h` 执行 |
+| 完整性校验 | `admin verify -limit 1000`（全量可省略 `-limit`，耗时与数据量成正比）；或开启 `STORAGE_VERIFY_INTERVAL` |
+| 审计检索 | `admin audit -limit 50 -action file.delete -key <uuid>`（输出含 request_id/来源 IP） |
 | 清理临时文件 | `admin clean-tmp -age 24h` |
 | 版本信息 | `admin version` / `123png-server` 启动日志 |
 
@@ -71,6 +72,27 @@ storage.example.com {
 ```
 
 保护窗口必须大于最慢的一次上传（含客户端慢速上传）。GC 与上传并发是安全的，但窗口过小会误删刚写入、尚未提交元数据的 Blob。
+
+### 回收站与合规
+
+- 删除文件默认进入回收站（`STORAGE_TRASH_RETENTION`，默认 7 天）。回收站继续占用磁盘与 Blob 引用。
+- 立即释放：`DELETE /api/v1/files/{id}?purge=true` 或批量 `POST /api/v1/files/batch-delete {"purge":true}`。
+- 恢复：`POST /api/v1/files/{id}/restore`；普通 Key 只能操作自己的文件，`admin` 可跨所有者。
+- 合规要求“不可恢复删除”时，在 `purge` 后仍需依赖磁盘/备份的保留策略（备份中可能仍存在）。
+- 回收站条目在 `state=deleted` 列表中可见，包含 `deleted_at`。
+
+### 审计日志
+
+- `audit_events` 记录上传/秒传/下载/删除/恢复/清除，字段：actor key、action、outcome、file、hash、size、request_id、remote_addr、时间。
+- 审计写入失败仅告警，不阻塞业务；建议对日志中的 `record audit event failed` 告警。
+- `AUDIT_RETENTION` 控制保留期（默认 90 天，`0` 不裁剪）；合规需要更长保留时请定期导出到外部 SIEM。
+- 不记录 token、文件名以外的内容、文件字节。
+
+### 配额管理
+
+- `QUOTA_MAX_FILES_PER_KEY` / `QUOTA_MAX_BYTES_PER_KEY` / `QUOTA_MAX_STORAGE_BYTES`，`0` 表示不限制；超限返回 `507 quota_exceeded`。
+- 配额按活跃文件计算，删除到回收站即释放；但物理空间要等 purge/GC 才回收。
+- 全局配额在新 Blob 写入时按明文大小保守估算；去重写入不受全局上限影响。
 
 ### Key 轮换
 
@@ -97,15 +119,26 @@ storage.example.com {
 
 ## 备份与恢复
 
+脚本（需要 PATH 中有 `pg_dump`/`pg_restore`，可选 `zstd`）：
+
+```bash
+# 备份：DB 自定义格式 + Blob 归档 + SHA256SUMS + manifest
+DATABASE_URL=... STORAGE_DIR=/data/blobs BACKUP_DIR=/backups ./scripts/backup.sh
+
+# 恢复（破坏性，必须显式 --force；建议先在空环境验证）
+DATABASE_URL=... STORAGE_DIR=/data/blobs ./scripts/restore.sh /backups/<ts> --force
+```
+
 - 备份对象：PostgreSQL + `STORAGE_DIR`。**必须保证一致性顺序**。
 - 流程：
-  1. 暂停 GC（或确保窗口大于备份时长）；
-  2. 数据库快照/`pg_dump`；
-  3. Blob 目录快照（rsync/snapshot，保留 mtime）；
+  1. 暂停 GC（或确保窗口大于备份时长）或使用卷快照；
+  2. 数据库 `pg_dump`/快照；
+  3. Blob 目录归档（脚本排除 `tmp/`，保留 mtime）；
   4. 恢复：先恢复 Blob，再恢复数据库；
-  5. 校验：`admin gc -dry-run`（应无大量孤儿）、`admin verify -limit 1000` 抽样。
+  5. 校验：`admin migrate`（如版本更新）、`admin gc -dry-run`（应无大量孤儿）、`admin verify -limit 1000` 抽样、跑 smoke。
 - 注意：删除是“先 DB 后文件”，因此“DB 有行、文件缺失”属于磁盘损坏；“文件有、DB 无行”是可安全回收的孤儿。
-- 演练建议每季度一次，记录 RTO/RPO。
+- 回收站与审计表也在数据库中；恢复后按原保留策略继续。
+- 演练建议每季度一次，记录 RTO/RPO。脚本本身不包含加密：备份目录请放在加密卷，或自行用 age/GPG 加密。
 
 ## 故障排查
 
@@ -124,6 +157,8 @@ storage.example.com {
 - `400`：文件名包含 `/`、`\`、控制字符或超长；`X-File-Id` 非 UUID；声明长度与实际不符。
 - `409`：`X-File-Id` 重试但内容不同（客户端 bug 或重放）。
 - `500`：查看日志中的 `store blob`/`register file` 错误；检查磁盘空间与 inode。
+- `507`：配额超限；检查 `admin stats`、Key 用量或全局存储上限。
+- `416`：Range 超出文件大小；检查 `Content-Range` 返回的总大小。
 
 ### 下载 500 / 内容缺失
 
@@ -131,7 +166,8 @@ storage.example.com {
 
 1. 从备份恢复对应 Blob（路径由哈希决定）；
 2. 或让客户端重新上传相同内容（会自愈重写）；
-3. 记录事件并运行 `admin verify` 评估影响范围。
+3. 记录事件并运行 `admin verify` 评估影响范围；
+4. 若开启了后台校验，检查 `storage_blob_verifications_total{result="failed"}` 与 `blob verification failed` 日志。
 
 ### 磁盘增长异常
 

@@ -22,6 +22,8 @@ var (
 	ErrDuplicate = errors.New("duplicate")
 	ErrInvalid   = errors.New("invalid")
 	ErrTooLarge  = errors.New("too large")
+	// ErrQuota indicates that a per-key or global storage quota was exceeded.
+	ErrQuota = errors.New("quota exceeded")
 )
 
 // File is a logical file entry. Multiple files may reference the same Blob.
@@ -33,10 +35,41 @@ type File struct {
 	Size        int64
 	Hash        [32]byte
 	CreatedAt   time.Time
+	// DeletedAt is set when the file is in the recycle bin (soft deleted).
+	DeletedAt *time.Time
 }
 
 // ETag returns a strong entity tag derived from the content hash.
 func (f File) ETag() string { return `"` + blob.HashHex(f.Hash) + `"` }
+
+// FileState selects which lifecycle states a listing returns.
+type FileState string
+
+// Supported file listing states.
+const (
+	StateActive  FileState = "active"
+	StateDeleted FileState = "deleted"
+	StateAll     FileState = "all"
+)
+
+// Valid reports whether s is a supported listing state.
+func (s FileState) Valid() bool {
+	return s == StateActive || s == StateDeleted || s == StateAll
+}
+
+// ParseFileState parses a query parameter value, defaulting to StateActive.
+func ParseFileState(v string) (FileState, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", string(StateActive):
+		return StateActive, nil
+	case string(StateDeleted):
+		return StateDeleted, nil
+	case string(StateAll):
+		return StateAll, nil
+	default:
+		return "", fmt.Errorf("%w: state must be active, deleted or all", ErrInvalid)
+	}
+}
 
 // Blob is the database metadata for a content-addressed blob.
 type Blob struct {
@@ -45,6 +78,30 @@ type Blob struct {
 	StoredSize int64
 	Codec      blob.Codec
 	RefCount   int
+	CreatedAt  time.Time
+}
+
+// Audit actions recorded by the service.
+const (
+	ActionFileUpload   = "file.upload"
+	ActionFileInstant  = "file.instant"
+	ActionFileDownload = "file.download"
+	ActionFileDelete   = "file.delete"
+	ActionFileRestore  = "file.restore"
+	ActionFilePurge    = "file.purge"
+)
+
+// AuditEvent is an append-only security/operations record.
+type AuditEvent struct {
+	ID         int64
+	ActorKeyID uuid.UUID // uuid.Nil for system actions
+	Action     string
+	Outcome    string
+	FileID     uuid.UUID // uuid.Nil when not applicable
+	Hash       *[32]byte
+	Size       int64
+	RequestID  string
+	RemoteAddr string
 	CreatedAt  time.Time
 }
 

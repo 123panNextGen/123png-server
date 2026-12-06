@@ -46,6 +46,8 @@ func main() {
 		err = cmdGC(args)
 	case "stats":
 		err = cmdStats(args)
+	case "audit":
+		err = cmdAudit(args)
 	case "verify":
 		err = cmdVerify(args)
 	case "clean-tmp":
@@ -74,6 +76,7 @@ Commands:
   revoke-key             Revoke an API key
   gc                     Garbage collect unreferenced blobs
   stats                  Show storage statistics
+  audit                  Show recent audit events
   verify                 Verify blob integrity against its content hash
   clean-tmp              Remove stale temporary upload files
   version                Print build information
@@ -254,7 +257,9 @@ func cmdGC(args []string) error {
 	fs := flags("gc")
 	dryRun := fs.Bool("dry-run", false, "report only, do not delete")
 	retention := fs.Duration("retention", time.Hour, "protect blobs younger than this")
-	limit := fs.Int("limit", 1000, "maximum unreferenced metadata rows per run")
+	trashRetention := fs.Duration("trash-retention", 0, "purge recycle-bin entries older than this (0 uses config)")
+	auditRetention := fs.Duration("audit-retention", 0, "prune audit events older than this (0 uses config)")
+	limit := fs.Int("limit", 1000, "maximum rows handled per category per run")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -266,21 +271,34 @@ func cmdGC(args []string) error {
 	}
 	defer closeFn()
 	svc, err := service.New(service.Options{
-		Repository:     e.repo,
-		Blobs:          e.store,
-		Spooler:        e.store,
-		MaxUploadBytes: e.cfg.HTTP.MaxUploadBytes,
-		Logger:         e.log,
+		Repository:          e.repo,
+		Blobs:               e.store,
+		Spooler:             e.store,
+		MaxUploadBytes:      e.cfg.HTTP.MaxUploadBytes,
+		Logger:              e.log,
+		QuotaBytesPerKey:    e.cfg.Quota.MaxBytesPerKey,
+		QuotaFilesPerKey:    e.cfg.Quota.MaxFilesPerKey,
+		QuotaStorageBytes:   e.cfg.Quota.MaxStorageBytes,
+		AllowedContentTypes: e.cfg.Upload.AllowedContentTypes,
+		TrashRetention:      e.cfg.Storage.TrashRetention,
+		AuditRetention:      e.cfg.Storage.AuditRetention,
 	})
 	if err != nil {
 		return err
 	}
-	report, err := svc.GC(ctx, service.GCOptions{DryRun: *dryRun, Retention: *retention, Limit: *limit})
+	report, err := svc.GC(ctx, service.GCOptions{
+		DryRun:         *dryRun,
+		Retention:      *retention,
+		TrashRetention: *trashRetention,
+		AuditRetention: *auditRetention,
+		Limit:          *limit,
+	})
 	if err != nil {
 		return err
 	}
-	fmt.Printf("dry_run=%v blob_rows_deleted=%d blob_files_deleted=%d orphan_files=%d orphan_files_deleted=%d\n",
-		report.DryRun, report.BlobRowsDeleted, report.BlobFilesDeleted, report.OrphanFilesFound, report.OrphanFilesDelete)
+	fmt.Printf("dry_run=%v trash_purged=%d blob_rows_deleted=%d blob_files_deleted=%d orphan_files=%d orphan_files_deleted=%d audit_pruned=%d\n",
+		report.DryRun, report.TrashPurged, report.BlobRowsDeleted, report.BlobFilesDeleted,
+		report.OrphanFilesFound, report.OrphanFilesDelete, report.AuditPruned)
 	return nil
 }
 
@@ -300,8 +318,58 @@ func cmdStats(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("files=%d blob_rows=%d plaintext_bytes=%d stored_bytes=%d\n", st.Files, st.BlobRows, st.BlobBytes, st.StoredSize)
+	fmt.Printf("active_files=%d deleted_files=%d blob_rows=%d plaintext_bytes=%d stored_bytes=%d\n",
+		st.ActiveFiles, st.DeletedFiles, st.BlobRows, st.BlobBytes, st.StoredSize)
 	return nil
+}
+
+func cmdAudit(args []string) error {
+	fs := flags("audit")
+	limit := fs.Int("limit", 100, "maximum events to show")
+	action := fs.String("action", "", "filter by action (e.g. file.delete)")
+	keyID := fs.String("key", "", "filter by actor key id")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	var actor uuid.UUID
+	if *keyID != "" {
+		id, err := uuid.Parse(*keyID)
+		if err != nil {
+			return fmt.Errorf("invalid -key: %w", err)
+		}
+		actor = id
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	e, closeFn, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	events, err := e.repo.ListAudit(ctx, *limit, *action, actor)
+	if err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "TIME\tACTION\tOUTCOME\tACTOR\tFILE\tSIZE\tHASH\tREQUEST_ID\tREMOTE")
+	for _, ev := range events {
+		actor := ev.ActorKeyID.String()
+		if ev.ActorKeyID == uuid.Nil {
+			actor = "system"
+		}
+		fileID := ev.FileID.String()
+		if ev.FileID == uuid.Nil {
+			fileID = "-"
+		}
+		hash := "-"
+		if ev.Hash != nil {
+			hash = blob.HashHex(*ev.Hash)
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+			ev.CreatedAt.UTC().Format(time.RFC3339), ev.Action, ev.Outcome, actor, fileID,
+			ev.Size, hash, ev.RequestID, ev.RemoteAddr)
+	}
+	return tw.Flush()
 }
 
 func cmdVerify(args []string) error {

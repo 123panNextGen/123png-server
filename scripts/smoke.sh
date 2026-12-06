@@ -75,17 +75,36 @@ echo "==> conditional GET"
 code="$(status_code -H "$AUTH" -H "If-None-Match: $etag" "$BASE_URL/api/v1/files/$file_id/content")"
 [ "$code" = "304" ] || fail "expected 304, got $code"
 
+echo "==> range request"
+head -c 16 "$workdir/payload.bin" > "$workdir/expected-prefix.bin"
+code="$(curl -sS -o "$workdir/range.bin" -w '%{http_code}'   -H "$AUTH" -H "Range: bytes=0-15" "$BASE_URL/api/v1/files/$file_id/content")"
+[ "$code" = "206" ] || fail "range request returned $code"
+cmp -s "$workdir/expected-prefix.bin" "$workdir/range.bin" || fail "range content mismatch"
+
+echo "==> hash probe (owner scoped)"
+code="$(status_code -I -H "$AUTH" "$BASE_URL/api/v1/blobs/$file_hash")"
+[ "$code" = "200" ] || fail "hash probe returned $code"
+
 echo "==> metadata and list"
 code="$(status_code -H "$AUTH" "$BASE_URL/api/v1/files/$file_id")"
 [ "$code" = "200" ] || fail "metadata returned $code"
 curl -fsS -H "$AUTH" "$BASE_URL/api/v1/files?limit=10" | grep -q "$file_id" || fail "file missing from list"
 
-echo "==> delete"
+echo "==> recycle bin (soft delete + restore)"
+code="$(status_code -X DELETE -H "$AUTH" "$BASE_URL/api/v1/files/$file_id")"
+[ "$code" = "204" ] || fail "soft delete returned $code"
+# Administrators may still inspect recycle-bin entries, so the trash listing is
+# the authoritative check here.
+curl -fsS -H "$AUTH" "$BASE_URL/api/v1/files?state=deleted" | grep -q "$file_id" || fail "file missing from trash"
+code="$(status_code -X POST -H "$AUTH" "$BASE_URL/api/v1/files/$file_id/restore")"
+[ "$code" = "200" ] || fail "restore returned $code"
+
+echo "==> purge"
 for id in "$file_id" "$second_id"; do
-  code="$(status_code -X DELETE -H "$AUTH" "$BASE_URL/api/v1/files/$id")"
-  [ "$code" = "204" ] || fail "delete $id returned $code"
+  code="$(status_code -X DELETE -H "$AUTH" "$BASE_URL/api/v1/files/$id?purge=true")"
+  [ "$code" = "204" ] || fail "purge $id returned $code"
 done
 code="$(status_code -H "$AUTH" "$BASE_URL/api/v1/files/$file_id")"
-[ "$code" = "404" ] || fail "deleted file still readable ($code)"
+[ "$code" = "404" ] || fail "purged file still readable ($code)"
 
 echo "OK: smoke test passed"

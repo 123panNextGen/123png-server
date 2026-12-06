@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -82,12 +83,18 @@ func run() error {
 	repo := postgres.New(pool)
 	registry := metrics.NewRegistry()
 	svc, err := service.New(service.Options{
-		Repository:     repo,
-		Blobs:          store,
-		Spooler:        store,
-		MaxUploadBytes: cfg.HTTP.MaxUploadBytes,
-		Logger:         logger,
-		Metrics:        registry,
+		Repository:          repo,
+		Blobs:               store,
+		Spooler:             store,
+		MaxUploadBytes:      cfg.HTTP.MaxUploadBytes,
+		Logger:              logger,
+		Metrics:             registry,
+		QuotaBytesPerKey:    cfg.Quota.MaxBytesPerKey,
+		QuotaFilesPerKey:    cfg.Quota.MaxFilesPerKey,
+		QuotaStorageBytes:   cfg.Quota.MaxStorageBytes,
+		AllowedContentTypes: cfg.Upload.AllowedContentTypes,
+		TrashRetention:      cfg.Storage.TrashRetention,
+		AuditRetention:      cfg.Storage.AuditRetention,
 	})
 	if err != nil {
 		return fmt.Errorf("init service: %w", err)
@@ -124,6 +131,7 @@ func run() error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go runGC(runCtx, svc, cfg, logger)
+	go runVerify(runCtx, svc, cfg, logger)
 
 	httpServer := &http.Server{
 		Addr:              cfg.HTTP.Addr,
@@ -133,6 +141,10 @@ func run() error {
 		MaxHeaderBytes:    cfg.HTTP.MaxHeaderBytes,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
+	tlsEnabled := cfg.HTTP.TLSCert != ""
+	if tlsEnabled {
+		httpServer.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
 
 	serveErr := make(chan error, 1)
 	go func() {
@@ -141,8 +153,14 @@ func run() error {
 				serveErr <- fmt.Errorf("http server panic: %v", rv)
 			}
 		}()
-		logger.Info("http server listening", "addr", cfg.HTTP.Addr)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Info("http server listening", "addr", cfg.HTTP.Addr, "tls", tlsEnabled)
+		var err error
+		if tlsEnabled {
+			err = httpServer.ListenAndServeTLS(cfg.HTTP.TLSCert, cfg.HTTP.TLSKey)
+		} else {
+			err = httpServer.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveErr <- err
 		}
 	}()
@@ -168,6 +186,47 @@ func run() error {
 
 // runGC periodically reclaims unreferenced blobs. It is disabled when
 // STORAGE_GC_INTERVAL is zero.
+// runVerify periodically checks a slice of blobs for corruption. It resumes
+// lexicographically across runs and wraps around.
+func runVerify(ctx context.Context, svc *service.Service, cfg config.Config, logger *slog.Logger) {
+	if cfg.Storage.VerifyInterval <= 0 {
+		return
+	}
+	defer func() {
+		if rv := recover(); rv != nil {
+			logger.Error("verify goroutine panic", "panic", rv)
+		}
+	}()
+	logger.Info("background blob verification enabled",
+		"interval", cfg.Storage.VerifyInterval, "batch", cfg.Storage.VerifyLimit)
+	ticker := time.NewTicker(cfg.Storage.VerifyInterval)
+	defer ticker.Stop()
+	var cursor *[32]byte
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		report, err := svc.VerifyBlobs(ctx, cfg.Storage.VerifyLimit, cursor)
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.Warn("blob verification run failed", "error", err)
+			}
+		} else {
+			cursor = report.LastHash
+			if report.Failed > 0 {
+				logger.Error("blob verification failures detected", "checked", report.Checked, "failed", report.Failed)
+			} else if report.Checked > 0 {
+				logger.Debug("blob verification run", "checked", report.Checked)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 func runGC(ctx context.Context, svc *service.Service, cfg config.Config, logger *slog.Logger) {
 	if cfg.Storage.GCInterval <= 0 {
 		return
@@ -183,16 +242,23 @@ func runGC(ctx context.Context, svc *service.Service, cfg config.Config, logger 
 		if ctx.Err() != nil {
 			return
 		}
-		report, err := svc.GC(ctx, service.GCOptions{Retention: cfg.Storage.GCRetention, Limit: 1000})
+		report, err := svc.GC(ctx, service.GCOptions{
+			Retention:      cfg.Storage.GCRetention,
+			TrashRetention: cfg.Storage.TrashRetention,
+			AuditRetention: cfg.Storage.AuditRetention,
+			Limit:          1000,
+		})
 		if err != nil {
 			if ctx.Err() == nil {
 				logger.Warn("garbage collection failed", "error", err)
 			}
-		} else if report.BlobRowsDeleted > 0 || report.OrphanFilesFound > 0 {
+		} else if report.BlobRowsDeleted > 0 || report.OrphanFilesFound > 0 || report.TrashPurged > 0 || report.AuditPruned > 0 {
 			logger.Info("garbage collection run",
+				"trash_purged", report.TrashPurged,
 				"blob_rows_deleted", report.BlobRowsDeleted,
 				"blob_files_deleted", report.BlobFilesDeleted,
-				"orphan_files", report.OrphanFilesFound)
+				"orphan_files", report.OrphanFilesFound,
+				"audit_pruned", report.AuditPruned)
 		}
 		select {
 		case <-ctx.Done():

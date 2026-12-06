@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"mime"
 	"net"
 	"os"
 	"strconv"
@@ -22,6 +23,8 @@ type Config struct {
 	HTTP    HTTP
 	DB      DB
 	Storage Storage
+	Upload  Upload
+	Quota   Quota
 	Auth    Auth
 	Log     Log
 }
@@ -35,6 +38,9 @@ type HTTP struct {
 	MaxHeaderBytes    int
 	MaxUploadBytes    int64
 	MetricsEnabled    bool
+	// TLSCert/TLSKey enable direct HTTPS when both are set.
+	TLSCert string
+	TLSKey  string
 }
 
 // DB holds PostgreSQL configuration.
@@ -57,6 +63,29 @@ type Storage struct {
 	MinCompressSize int64
 	GCInterval      time.Duration
 	GCRetention     time.Duration
+	// TrashRetention is how long soft-deleted files stay in the recycle bin
+	// before GC purges them. Zero purges on the next GC run.
+	TrashRetention time.Duration
+	// VerifyInterval enables background blob integrity verification.
+	VerifyInterval time.Duration
+	// VerifyLimit bounds how many blobs a single verification run checks.
+	VerifyLimit int
+	// AuditRetention is how long audit events are kept (0 disables pruning).
+	AuditRetention time.Duration
+}
+
+// Upload holds upload content restrictions.
+type Upload struct {
+	// AllowedContentTypes is an optional allowlist. Entries are either exact
+	// media types (text/plain) or wildcards (image/*). Empty allows all.
+	AllowedContentTypes []string
+}
+
+// Quota holds optional storage quotas. Zero means unlimited.
+type Quota struct {
+	MaxBytesPerKey  int64
+	MaxFilesPerKey  int64
+	MaxStorageBytes int64
 }
 
 // Compression selects the blob payload codec.
@@ -70,7 +99,6 @@ const (
 
 // Auth holds authentication and rate limiting configuration.
 type Auth struct {
-	Enabled        bool
 	CacheTTL       time.Duration
 	NegativeTTL    time.Duration
 	RateLimitRPS   float64
@@ -107,6 +135,8 @@ func LoadFrom(lookup func(string) string) (Config, error) {
 		MaxHeaderBytes:    l.integer("HTTP_MAX_HEADER_BYTES", 1<<20),
 		MaxUploadBytes:    l.integer64("MAX_UPLOAD_BYTES", 512<<20),
 		MetricsEnabled:    l.boolean("METRICS_ENABLED", true),
+		TLSCert:           l.str("HTTP_TLS_CERT", ""),
+		TLSKey:            l.str("HTTP_TLS_KEY", ""),
 	}
 
 	cfg.DB = DB{
@@ -127,6 +157,19 @@ func LoadFrom(lookup func(string) string) (Config, error) {
 		MinCompressSize: l.integer64("STORAGE_MIN_COMPRESS_BYTES", 512),
 		GCInterval:      l.duration("STORAGE_GC_INTERVAL", 0),
 		GCRetention:     l.duration("STORAGE_GC_RETENTION", time.Hour),
+		TrashRetention:  l.duration("STORAGE_TRASH_RETENTION", 7*24*time.Hour),
+		VerifyInterval:  l.duration("STORAGE_VERIFY_INTERVAL", 0),
+		VerifyLimit:     l.integer("STORAGE_VERIFY_LIMIT", 100),
+		AuditRetention:  l.duration("AUDIT_RETENTION", 90*24*time.Hour),
+	}
+
+	cfg.Upload = Upload{
+		AllowedContentTypes: l.list("UPLOAD_CONTENT_TYPE_ALLOWLIST"),
+	}
+	cfg.Quota = Quota{
+		MaxBytesPerKey:  l.integer64("QUOTA_MAX_BYTES_PER_KEY", 0),
+		MaxFilesPerKey:  l.integer64("QUOTA_MAX_FILES_PER_KEY", 0),
+		MaxStorageBytes: l.integer64("QUOTA_MAX_STORAGE_BYTES", 0),
 	}
 
 	cfg.Auth = Auth{
@@ -191,8 +234,28 @@ func (c Config) Validate() error {
 	if c.Storage.MinCompressSize < 0 {
 		errs = append(errs, errors.New("STORAGE_MIN_COMPRESS_BYTES must not be negative"))
 	}
-	if c.Storage.GCInterval < 0 || c.Storage.GCRetention < 0 {
-		errs = append(errs, errors.New("storage GC durations must not be negative"))
+	if c.Storage.GCInterval < 0 || c.Storage.GCRetention < 0 || c.Storage.TrashRetention < 0 {
+		errs = append(errs, errors.New("storage GC/trash durations must not be negative"))
+	}
+	if c.Storage.VerifyInterval < 0 {
+		errs = append(errs, errors.New("STORAGE_VERIFY_INTERVAL must not be negative"))
+	}
+	if c.Storage.VerifyLimit <= 0 {
+		errs = append(errs, errors.New("STORAGE_VERIFY_LIMIT must be positive"))
+	}
+	if c.Storage.AuditRetention < 0 {
+		errs = append(errs, errors.New("AUDIT_RETENTION must not be negative"))
+	}
+	if c.Quota.MaxBytesPerKey < 0 || c.Quota.MaxFilesPerKey < 0 || c.Quota.MaxStorageBytes < 0 {
+		errs = append(errs, errors.New("QUOTA_* values must not be negative"))
+	}
+	if (c.HTTP.TLSCert == "") != (c.HTTP.TLSKey == "") {
+		errs = append(errs, errors.New("HTTP_TLS_CERT and HTTP_TLS_KEY must be set together"))
+	}
+	for _, ct := range c.Upload.AllowedContentTypes {
+		if err := validMediaTypePattern(ct); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if c.Auth.RateLimitRPS < 0 || c.Auth.RateLimitBurst < 0 {
 		errs = append(errs, errors.New("AUTH_RATE_LIMIT_* must not be negative"))
@@ -298,6 +361,38 @@ func (l *loader) boolean(name string, def bool) bool {
 		return def
 	}
 	return b
+}
+
+func (l *loader) list(name string) []string {
+	raw := strings.TrimSpace(l.lookup(name))
+	if raw == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, 4)
+	for _, part := range strings.Split(raw, ",") {
+		v := strings.ToLower(strings.TrimSpace(part))
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+func validMediaTypePattern(v string) error {
+	if strings.HasSuffix(v, "/*") {
+		if len(v) <= 2 || strings.Count(v, "/") != 1 {
+			return fmt.Errorf("UPLOAD_CONTENT_TYPE_ALLOWLIST entry %q is not a valid wildcard", v)
+		}
+		return nil
+	}
+	mediaType, _, err := mime.ParseMediaType(v)
+	if err != nil || !strings.Contains(mediaType, "/") {
+		return fmt.Errorf("UPLOAD_CONTENT_TYPE_ALLOWLIST entry %q is not a valid media type", v)
+	}
+	return nil
 }
 
 func (l *loader) logLevel(name string, def slog.Level) slog.Level {

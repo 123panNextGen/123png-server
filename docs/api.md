@@ -4,28 +4,28 @@ Base path: `/api/v1`。除健康检查与指标外，所有接口都需要 API K
 
 ## 认证
 
-支持两种等价方式：
-
 ```http
 Authorization: Bearer pnk_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
+
+或等价：
 
 ```http
 X-API-Key: pnk_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
 - Token 格式：`pnk_` + 43 字符 base64url（32 字节随机数）。
-- 作用域：`read`（读元数据/内容）、`write`（上传/删除）、`admin`（跨所有者访问与管理）。
-- 失败返回 `401`，响应头包含 `WWW-Authenticate: Bearer realm="123png"`。
+- 作用域：`read`（读元数据/内容）、`write`（上传/删除/恢复）、`admin`（跨所有者访问、查看回收站内容、全局 hash 预检）。
+- 失败返回 `401`，响应头 `WWW-Authenticate: Bearer realm="123png"`。
 - 每个 Key 默认 50 rps / burst 100 的令牌桶限流，超限返回 `429` 与 `Retry-After: 1`。
 
 ## 通用约定
 
 - 请求/响应均为 JSON（上传/下载为原始字节）。
-- 响应头包含 `X-Request-Id`；客户端可传入自定义值（≤128 可见 ASCII），服务端会回显。
-- 时间均为 UTC RFC3339（纳秒精度）。
-- 分页使用 keyset 游标：响应 `next_cursor` 为空表示结束。
-- 所有错误响应结构：
+- 响应头包含 `X-Request-Id`；客户端可传入 ≤128 可见 ASCII 自定义值，服务端回显。
+- 时间为 UTC RFC3339。
+- 分页使用 keyset 游标：`next_cursor` 为空表示结束。
+- 错误响应：
 
 ```json
 {
@@ -39,15 +39,17 @@ X-API-Key: pnk_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 | HTTP | code | 含义 |
 | --- | --- | --- |
-| 400 | `invalid_request` | 参数/文件名/媒体类型/UUID 非法 |
+| 400 | `invalid_request` | 参数/文件名/媒体类型/UUID/hash/JSON 非法 |
 | 401 | `unauthorized` | 缺少或无效 Key |
 | 403 | `forbidden` | 缺少作用域或非文件所有者 |
-| 404 | `not_found` | 文件或路由不存在 |
-| 409 | `conflict` | `X-File-Id` 已存在但内容/所有者不同 |
+| 404 | `not_found` | 文件/内容/路由不存在（含不在回收站中的文件） |
+| 409 | `conflict` | `X-File-Id`/`file_id` 已存在但内容/所有者不同，或文件在回收站 |
 | 413 | `too_large` | 请求体超过 `MAX_UPLOAD_BYTES` |
+| 416 | `range_not_satisfiable` | `Range` 无法满足（响应含 `Content-Range: bytes */<size>`） |
 | 429 | `rate_limited` | 超出 Key 限流 |
 | 500 | `internal` | 内部错误（详情仅记录在服务端日志） |
-| 504 | `timeout` | 请求超时/客户端取消后的服务端超时 |
+| 504 | `timeout` | 请求超时 |
+| 507 | `quota_exceeded` | 超出按 Key 或全局配额 |
 
 ## 数据结构
 
@@ -60,11 +62,14 @@ X-API-Key: pnk_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
   "hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "etag": "\"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"",
   "created_at": "2026-01-02T03:04:05.123456789Z",
+  "deleted_at": "2026-01-03T04:05:06Z",
   "deduplicated": false
 }
 ```
 
-`hash` 为明文 SHA-256（小写 hex），`etag` 是带引号的强 ETag。`deduplicated=true` 表示本次上传复用了已存在的物理 Blob。
+- `hash`：明文 SHA-256（小写 hex）；`etag` 为带引号的强 ETag。
+- `deleted_at` 仅在回收站条目中出现。
+- `deduplicated=true`：本次上传/秒传复用了已存在的物理 Blob。
 
 ## 上传文件
 
@@ -76,17 +81,15 @@ POST /api/v1/files
 | --- | --- | --- | --- |
 | Header | `X-File-Name` | 二选一 | 文件名（UTF-8，≤255 字节，禁止 `/`、`\`、控制字符） |
 | Query | `name` | 二选一 | 文件名的 URL 编码形式，`X-File-Name` 优先 |
-| Header | `Content-Type` | 否 | 媒体类型，非法时回退 `application/octet-stream` |
+| Header | `Content-Type` | 否 | 媒体类型；配置白名单时超出范围返回 `400` |
 | Header | `X-File-Id` | 否 | 客户端指定 UUID，用于幂等重试 |
 | Body | 原始字节 | 是 | 支持 `Content-Length` 与 chunked |
 
-- `201 Created`：新建文件（可能复用了已有 Blob）。
-- `200 OK`：`X-File-Id` 命中相同内容的既有文件（幂等重试）。
-- `Location: /api/v1/files/{id}`。
-- `409 Conflict`：同一 `X-File-Id` 已存在，但内容哈希或所有者不一致。
+- `201 Created`：新建文件（`deduplicated` 表示是否复用 Blob）。
+- `200 OK`：相同 `X-File-Id` 与内容的重试。
+- `409 Conflict`：同 ID 不同内容/所有者，或目标文件仍在回收站。
+- `507`：超出配额（按 Key 文件数/字节或全局存储上限）。
 - 超过 `MAX_UPLOAD_BYTES` 返回 `413`；请求体不会整体读入内存。
-
-示例：
 
 ```bash
 curl -i -X POST http://127.0.0.1:8080/api/v1/files \
@@ -96,16 +99,48 @@ curl -i -X POST http://127.0.0.1:8080/api/v1/files \
   --data-binary @hello.txt
 ```
 
+## 秒传
+
+### 预检
+
+```
+GET  /api/v1/blobs/{hash}
+HEAD /api/v1/blobs/{hash}
+```
+
+- 仅当当前 Key 拥有该内容的**活跃文件**时返回 `200`（管理员可全局探测）。
+- 响应头：`ETag`、`X-Blob-Hash`、`X-Blob-Size`。
+- GET 响应体：`{"exists":true,"hash":"...","size":123}`。
+- 不拥有该内容时返回 `404`（不泄露全局存在性）。
+
+### 创建文件记录
+
+```
+POST /api/v1/files/instant
+Content-Type: application/json
+
+{
+  "hash": "<64 hex sha256>",
+  "name": "copy.txt",
+  "content_type": "text/plain",
+  "size": 123,
+  "file_id": "optional-uuid"
+}
+```
+
+- 仅能为当前 Key 已拥有的内容创建新文件记录（无需再次传输字节）。
+- `201` 成功；`200` 幂等重试；`404` 不拥有该内容/Blob 不存在；`400` size 与已存内容不符；`507` 配额超限。
+
 ## 列出文件
 
 ```
-GET /api/v1/files?limit=100&cursor=<opaque>
+GET /api/v1/files?state=active&limit=100&cursor=<opaque>
 ```
 
+- `state`：`active`（默认）、`deleted`（回收站）、`all`。
 - `limit`：1–1000，默认 100。
-- `cursor`：上一页返回的 `next_cursor`。
-- 普通 Key 仅能看到自己的文件；`admin` 可看到全部。
-- 按 `created_at DESC, id DESC` 排序。
+- 普通 Key 只能看到自己的文件（含自己的回收站）；`admin` 可看到全部。
+- 排序：`created_at DESC, id DESC`。
 
 ```json
 {
@@ -120,12 +155,12 @@ GET /api/v1/files?limit=100&cursor=<opaque>
 GET /api/v1/files/{id}
 ```
 
-返回 `File`；非所有者返回 `403`，不存在返回 `404`。
+回收站中的文件对普通 Key 返回 `404`；`admin` 可读取。
 
 ## 下载内容
 
 ```
-GET /api/v1/files/{id}/content
+GET  /api/v1/files/{id}/content
 HEAD /api/v1/files/{id}/content
 ```
 
@@ -134,29 +169,60 @@ HEAD /api/v1/files/{id}/content
 | 头 | 说明 |
 | --- | --- |
 | `Content-Type` | 上传时记录的媒体类型 |
-| `Content-Length` | 明文大小 |
+| `Content-Length` | 本次响应体长度（Range 时为该段长度） |
 | `ETag` | 内容 SHA-256（强 ETag） |
-| `Content-Disposition` | `attachment; filename=...`（非 ASCII 使用 RFC 2231 编码） |
+| `Content-Disposition` | `attachment; filename=...`（非 ASCII 使用 RFC 2231） |
 | `X-Content-Type-Options` | `nosniff` |
 | `Cache-Control` | `private, max-age=0, must-revalidate` |
+| `Accept-Ranges` | `bytes` |
+| `Content-Range` | 仅 `206`/`416` 时出现 |
 
-- `If-None-Match` 命中则返回 `304 Not Modified`（无响应体）。
-- `HEAD` 返回与 GET 相同的头部，无响应体。
-- **不支持** `Range`：请求中的 `Range` 会被忽略并返回完整内容（见 TODO）。
+### Range
+
+- 支持**单段**范围：`bytes=start-end`、`bytes=start-`、`bytes=-suffix`。
+- 多段范围会被忽略（返回完整 `200`）。
+- `If-None-Match` 命中时优先返回 `304`。
+- `If-Range` 仅支持强 ETag；校验失败返回完整 `200`。
+- 不可满足范围返回 `416` + `Content-Range: bytes */<size>`。
+- raw Blob 直接 `seek`；zstd Blob 需流式跳过前缀（CPU/IO 与 offset 成正比）。
 
 ```bash
-curl -fL -H "Authorization: Bearer $TOKEN" \
-  "http://127.0.0.1:8080/api/v1/files/$ID/content" -o out.bin
+curl -H "Authorization: Bearer $TOKEN" -H "Range: bytes=0-1023" \
+  "http://127.0.0.1:8080/api/v1/files/$ID/content" -o part.bin
 ```
 
 ## 删除文件
 
 ```
 DELETE /api/v1/files/{id}
+DELETE /api/v1/files/{id}?purge=true
 ```
 
-- `204 No Content`（幂等性：重复删除返回 `404`）。
-- 最后一个引用被删除时，物理 Blob 立即回收；回收失败由 GC 兜底。
+- 默认软删除（进入回收站）：`204`，重复删除幂等。
+- `purge=true`：立即物理删除；最后一个引用被删除时回收 Blob。
+- 回收站条目仍占用 Blob 引用，直到 `purge` 或 GC 到期。
+
+## 批量删除
+
+```
+POST /api/v1/files/batch-delete
+Content-Type: application/json
+
+{"ids": ["uuid1", "uuid2"], "purge": false}
+```
+
+- 最多 1000 个，自动去重；重复 ID 只处理一次。
+- 返回 `{"deleted":[...],"errors":{"<uuid>":"..."}}`；单个失败不影响其余。
+- 权限与审计与单文件删除一致。
+
+## 恢复
+
+```
+POST /api/v1/files/{id}/restore
+```
+
+- 从回收站恢复，返回 `200` 与文件元数据；对未删除文件幂等。
+- 普通 Key 仅能恢复自己的文件；`admin` 可跨所有者。
 
 ## 当前 Key
 
@@ -165,11 +231,7 @@ GET /api/v1/whoami
 ```
 
 ```json
-{
-  "key_id": "0b0e...",
-  "name": "dev",
-  "scopes": ["read", "write"]
-}
+{"key_id":"0b0e...","name":"dev","scopes":["read","write"]}
 ```
 
 ## 健康检查与指标
@@ -177,23 +239,11 @@ GET /api/v1/whoami
 | 路径 | 说明 |
 | --- | --- |
 | `GET /healthz` | 进程存活，始终 `200`（JSON 含 version/commit） |
-| `GET /readyz` | 3s 内 Ping 数据库；成功 `200 {"status":"ready"}`，失败 `503 {"status":"not_ready"}` |
-| `GET /metrics` | Prometheus 文本格式（`METRICS_ENABLED=false` 时返回 404） |
-
-## 错误示例
-
-```json
-{
-  "error": {
-    "code": "invalid_request",
-    "message": "file name contains illegal characters",
-    "request_id": "9a1f..."
-  }
-}
-```
+| `GET /readyz` | 3s 内 Ping 数据库；成功 `200`，失败 `503` |
+| `GET /metrics` | Prometheus 文本格式（`METRICS_ENABLED=false` 时 404） |
 
 ## 版本与兼容
 
 - 当前为 `v1` 路径前缀；不兼容变更将引入 `/api/v2`。
-- 响应中可能新增字段，客户端应忽略未知字段。
-- 未实现的 `Range`、软删除、分享链接等在 [TODO.md](../TODO.md) 中跟踪。
+- 响应可能新增字段，客户端应忽略未知字段。
+- 未实现：分享链接、Webhook、OpenAPI 规范、OIDC（见 [TODO.md](../TODO.md)）。

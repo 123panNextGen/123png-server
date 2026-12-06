@@ -38,13 +38,28 @@ internal/domain  → 仅 uuid + blob.Codec
 2. 鉴权：解析 Bearer/X-API-Key → 形状校验 → `auth.CachedStore` 查 DB（负缓存）→ 作用域校验 → 令牌桶限流。
 3. Handler：读取 `X-File-Name`/`?name`、可选 `X-File-Id`；`Content-Length` 超限提前 413；`http.MaxBytesReader` 兜底。
 4. Service：
-   - 文件名与媒体类型校验（拒绝路径分隔符、控制字符、超长）。
+   - 文件名与媒体类型校验（拒绝路径分隔符、控制字符、超长；可配置 MIME 白名单）。
+   - 配额检查（按 Key 文件数/字节、全局存储上限）。
    - 流式写入同文件系统的临时文件，同时计算 SHA-256，超限即中止。
    - 查询 Blob 元数据：存在则跳过写入（并 `Stat` 校验物理文件，缺失则自愈重写）。
    - 不存在则 `blob.Put`：压缩（或不压缩）→ 写头 → fsync → 原子 rename。
    - 事务内 `INSERT blobs ... ON CONFLICT DO UPDATE ref_count+1` + `INSERT files`；唯一冲突回滚。
    - 若 `X-File-Id` 已存在且内容一致 → 幂等返回原记录（`200`）；内容不一致 → `409`。
 5. 响应 `201/200`，返回元数据与 `Location`，`deduplicated` 表示是否复用了已有 Blob。
+
+### 秒传 `POST /api/v1/files/instant`
+
+1. 客户端先 `GET/HEAD /api/v1/blobs/{hash}` 预检；服务端仅在**调用者已拥有该内容的活跃文件**（或 `admin`）时返回 `200` 与大小，避免跨租户探测。
+2. 秒传请求携带 `hash/name/size`：服务端再次校验归属、`size` 与 Blob 元数据一致、物理文件存在。
+3. 配额检查后直接插入 `files` 行（`INSERT blobs ... ON CONFLICT ref_count+1`），不传输字节；审计 `file.instant`。
+4. 同样支持 `file_id` 幂等重试。
+
+### 回收站与清除
+
+- 默认删除是软删除：`files.deleted_at` 置为当前时间，**不改变引用计数**；列表默认排除，`state=deleted` 可查看自己的回收站（admin 可跨租户）。
+- 恢复：清空 `deleted_at`，幂等。
+- 清除（`purge=true` 或 GC 到期）：事务内删除行并 `ref_count-1`，归零时删除 Blob 行；提交后删除物理文件。
+- 批量删除逐个执行同一逻辑，单个失败不影响其他项，并分别记录审计。
 
 ### 下载 `GET /api/v1/files/{id}/content`
 
@@ -54,19 +69,22 @@ internal/domain  → 仅 uuid + blob.Codec
 4. `If-None-Match` 命中返回 `304`；`HEAD` 只返回头部；否则流式写出（不整块读入内存）。
 5. 流式写出失败时无法回滚状态码，只能记录日志（连接中断由客户端感知）。
 
-### 删除 `DELETE /api/v1/files/{id}`
+### 删除 / 清除
 
 1. 事务内 `SELECT ... FOR UPDATE`，校验所有权（admin 可跨租户）。
-2. 删除文件行 → `UPDATE blobs SET ref_count = ref_count - 1 RETURNING ref_count`。
-3. `ref_count <= 0` 时删除 Blob 行；提交事务。
+2. 软删除仅设置 `deleted_at`（幂等），引用计数不变。
+3. 清除时删除文件行 → `UPDATE blobs SET ref_count = ref_count - 1 RETURNING ref_count`；归零删除 Blob 行；提交。
 4. 事务成功后删除物理文件；物理删除失败只记录日志并交由 GC 兜底（元数据已删除，不会产生悬挂引用）。
+5. 每个操作写入 `audit_events`（actor、file、hash、size、request_id、remote_addr），失败仅告警，不影响主流程。
 
 ### GC
 
 两种触发方式：`STORAGE_GC_INTERVAL` 后台协程、`admin gc`（可 `-dry-run`）。
 
+- **过期回收站**：删除 `deleted_at` 早于 `STORAGE_TRASH_RETENTION` 的文件并回收 Blob（审计 outcome=expired）。
 - **无引用元数据**：删除 `ref_count = 0` 且早于保护窗口的行，同时删除物理文件。
 - **孤儿文件**：遍历目录，若文件在 DB 中无对应行且修改时间早于保护窗口，则删除。
+- **审计裁剪**：删除早于 `AUDIT_RETENTION` 的事件（`0` 关闭）。
 - 保护窗口（`STORAGE_GC_RETENTION`）避免与“已写入文件、尚未提交元数据”的并发上传竞争；必须大于一次上传的最大耗时。
 
 ## 数据模型
@@ -74,12 +92,13 @@ internal/domain  → 仅 uuid + blob.Codec
 ```
 api_keys(id PK, name, key_hash UNIQUE, key_prefix, scopes text[], created_at, revoked_at)
 blobs(hash PK bytea(32), size_bytes, stored_bytes, codec smallint, ref_count, created_at)
-files(id PK, owner_id FK→api_keys, blob_hash FK→blobs, name, content_type, size_bytes, created_at)
+files(id PK, owner_id FK→api_keys, blob_hash FK→blobs, name, content_type, size_bytes, created_at, deleted_at)
+audit_events(id PK, created_at, actor_key_id, action, outcome, file_id, blob_hash, size_bytes, request_id, remote_addr, details)
 ```
 
 - `blobs.hash` 是明文 SHA-256；`files` 与 `blobs` 是 N:1。
 - `ref_count` 与 `files` 行在同一事务内变更，保证一致性；数据库约束（`ref_count >= 0`）兜底。
-- `files (owner_id, created_at DESC, id DESC)` 支撑 keyset 分页；`blobs (created_at) WHERE ref_count = 0` 支撑 GC 扫描。
+- `files` 的活跃/回收站部分索引支撑分页与回收站扫描；`blobs (created_at) WHERE ref_count = 0` 支撑 GC 扫描；`audit_events` 按时间/actor/action 建索引。
 - 软删除 Key：`revoked_at` 非空即拒绝认证；文件仍保留（所有者 Key 行因 FK `ON DELETE RESTRICT` 不可物理删除）。
 
 ## 一致性与故障语义
@@ -104,16 +123,20 @@ files(id PK, owner_id FK→api_keys, blob_hash FK→blobs, name, content_type, s
 ## 可观测性
 
 - **日志**：slog JSON（可切 text），字段包含 `request_id`、`method`、`path`、`status`、`bytes`、`duration_ms`、`api_key_id`（仅 ID，不含 token）。错误日志带上下文（file_id/hash）。
+- **审计**：`audit_events` 持久化上传/秒传/下载/删除/恢复/清除；`admin audit` 查询，按保留期裁剪。审计写入失败只告警（不阻塞主操作）。
 - **指标**（`/metrics`）：
   - `http_requests_total{method,route,status}`、`http_request_duration_seconds{method,route}`（直方图）
   - `storage_uploads_total{result=new_blob|deduplicated|idempotent}`、`storage_bytes_uploaded_total`
-  - `storage_files_deleted_total`、`storage_downloads_total{result=served|failed}`、`storage_gc_blobs_deleted_total`
+  - `storage_files_deleted_total{result=soft|purged}`、`storage_files_restored_total`
+  - `storage_downloads_total{result=served|failed}`、`storage_gc_blobs_deleted_total`
+  - `storage_blob_verifications_total{result=checked|failed}`
 - **探针**：`/healthz` 仅进程存活；`/readyz` 带 3s 超时 Ping 数据库，失败返回 503。
 
 ## 安全设计
 
 - **认证**：256-bit 随机 token（`pnk_` 前缀），服务端仅保存 SHA-256；查询按哈希索引，命中后再常量时间比较。
 - **授权**：作用域 `read`/`write`/`admin`，`admin` 隐含全部；资源级校验（owner）在服务端完成，默认拒绝。
-- **输入**：所有外部输入（文件名、媒体类型、UUID、limit/cursor、请求体大小）均校验；路径完全由哈希派生，不接受用户路径。
+- **输入**：所有外部输入（文件名、媒体类型、UUID、limit/cursor、hash、JSON、请求体大小）均校验；路径完全由哈希派生，不接受用户路径。可选的 MIME 白名单在服务端强制。
+- **去重探测**：全局去重仍会通过正常上传的 `deduplicated` 字段暴露“内容是否存在”；秒传/预检则严格限制为已拥有该内容的 Key（`admin` 可全局探测）。多租户需租户内去重或客户端加密（见 TODO）。
 - **资源耗尽**：上传大小上限、请求头大小上限、读头超时、令牌桶限流、数据库语句超时、`io.ReadAll` 仅用于测试。
 - **信息泄露**：错误响应不包含内部细节；日志不打印 token/内容；`/metrics` 无敏感信息（但建议内网暴露）。

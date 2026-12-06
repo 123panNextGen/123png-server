@@ -19,14 +19,15 @@ import (
 )
 
 type fileResponse struct {
-	ID           uuid.UUID `json:"id"`
-	Name         string    `json:"name"`
-	ContentType  string    `json:"content_type"`
-	Size         int64     `json:"size"`
-	Hash         string    `json:"hash"`
-	ETag         string    `json:"etag"`
-	CreatedAt    time.Time `json:"created_at"`
-	Deduplicated bool      `json:"deduplicated,omitempty"`
+	ID           uuid.UUID  `json:"id"`
+	Name         string     `json:"name"`
+	ContentType  string     `json:"content_type"`
+	Size         int64      `json:"size"`
+	Hash         string     `json:"hash"`
+	ETag         string     `json:"etag"`
+	CreatedAt    time.Time  `json:"created_at"`
+	DeletedAt    *time.Time `json:"deleted_at,omitempty"`
+	Deduplicated bool       `json:"deduplicated,omitempty"`
 }
 
 type listResponse struct {
@@ -45,6 +46,11 @@ type errorDetail struct {
 }
 
 func toFileResponse(f domain.File, deduplicated bool) fileResponse {
+	var deletedAt *time.Time
+	if f.DeletedAt != nil {
+		t := f.DeletedAt.UTC()
+		deletedAt = &t
+	}
 	return fileResponse{
 		ID:           f.ID,
 		Name:         f.Name,
@@ -53,6 +59,7 @@ func toFileResponse(f domain.File, deduplicated bool) fileResponse {
 		Hash:         blob.HashHex(f.Hash),
 		ETag:         f.ETag(),
 		CreatedAt:    f.CreatedAt.UTC(),
+		DeletedAt:    deletedAt,
 		Deduplicated: deduplicated,
 	}
 }
@@ -91,6 +98,8 @@ func classify(err error) (status int, code, msg string) {
 		return http.StatusBadRequest, "invalid_request", err.Error()
 	case errors.Is(err, domain.ErrTooLarge), errors.As(err, &maxBytes):
 		return http.StatusRequestEntityTooLarge, "too_large", "request body exceeds the upload limit"
+	case errors.Is(err, domain.ErrQuota):
+		return http.StatusInsufficientStorage, "quota_exceeded", err.Error()
 	case errors.Is(err, domain.ErrConflict):
 		return http.StatusConflict, "conflict", err.Error()
 	case errors.Is(err, context.DeadlineExceeded):
@@ -128,6 +137,72 @@ func contentDisposition(name string) string {
 		return v
 	}
 	return "attachment"
+}
+
+var errInvalidRange = errors.New("invalid range")
+
+// parseRange parses a single byte range. Multiple ranges are deliberately not
+// supported: ok=false means the caller should serve the full representation.
+func parseRange(header string, size int64) (start, length int64, ok bool, err error) {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0, 0, false, nil
+	}
+	const prefix = "bytes="
+	if len(header) < len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
+		return 0, 0, false, nil
+	}
+	spec := strings.TrimSpace(header[len(prefix):])
+	if spec == "" || strings.Contains(spec, ",") {
+		return 0, 0, false, nil
+	}
+	if size <= 0 {
+		return 0, 0, false, errInvalidRange
+	}
+	dash := strings.Index(spec, "-")
+	if dash < 0 {
+		return 0, 0, false, errInvalidRange
+	}
+	startRaw := strings.TrimSpace(spec[:dash])
+	endRaw := strings.TrimSpace(spec[dash+1:])
+
+	if startRaw == "" {
+		n, parseErr := strconv.ParseInt(endRaw, 10, 64)
+		if parseErr != nil || n <= 0 {
+			return 0, 0, false, errInvalidRange
+		}
+		if n > size {
+			n = size
+		}
+		return size - n, n, true, nil
+	}
+
+	start, parseErr := strconv.ParseInt(startRaw, 10, 64)
+	if parseErr != nil || start < 0 || start >= size {
+		return 0, 0, false, errInvalidRange
+	}
+	end := size - 1
+	if endRaw != "" {
+		end, parseErr = strconv.ParseInt(endRaw, 10, 64)
+		if parseErr != nil || end < start {
+			return 0, 0, false, errInvalidRange
+		}
+		if end >= size {
+			end = size - 1
+		}
+	}
+	return start, end - start + 1, true, nil
+}
+
+// ifRangeMatches reports whether an If-Range validator allows a partial
+// response. Only strong ETag validators are supported; dates fall back to a
+// full response, which is always safe.
+func ifRangeMatches(header, etag string) bool {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return true
+	}
+	return strings.TrimPrefix(header, "W/") == etag
 }
 
 func etagMatches(header, etag string) bool {

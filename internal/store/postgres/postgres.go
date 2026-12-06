@@ -1,4 +1,4 @@
-// Package postgres implements the file/key repository on PostgreSQL.
+// Package postgres implements the file/key/audit repository on PostgreSQL.
 package postgres
 
 import (
@@ -149,7 +149,7 @@ func (s *Store) CreateFile(ctx context.Context, f domain.File, b domain.Blob) er
 	return nil
 }
 
-const fileColumns = `id, owner_id, name, content_type, size_bytes, blob_hash, created_at`
+const fileColumns = `id, owner_id, name, content_type, size_bytes, blob_hash, created_at, deleted_at`
 
 // GetFile fetches file metadata by id.
 func (s *Store) GetFile(ctx context.Context, id uuid.UUID) (domain.File, error) {
@@ -164,11 +164,30 @@ func (s *Store) GetFile(ctx context.Context, id uuid.UUID) (domain.File, error) 
 	return f, nil
 }
 
+// FindFileByHash returns the newest active file owned by owner with the given
+// content hash.
+func (s *Store) FindFileByHash(ctx context.Context, owner uuid.UUID, hash [32]byte) (domain.File, error) {
+	row := s.pool.QueryRow(ctx, `SELECT `+fileColumns+` FROM files
+		WHERE owner_id = $1 AND blob_hash = $2 AND deleted_at IS NULL
+		ORDER BY created_at DESC LIMIT 1`, owner, hash[:])
+	f, err := scanFile(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.File{}, domain.ErrNotFound
+		}
+		return domain.File{}, fmt.Errorf("find file by hash: %w", err)
+	}
+	return f, nil
+}
+
 // ListFiles returns files visible to owner (all files when all is true) using
 // keyset pagination. It returns the next cursor, empty when exhausted.
-func (s *Store) ListFiles(ctx context.Context, owner uuid.UUID, all bool, limit int, cursor string) ([]domain.File, string, error) {
+func (s *Store) ListFiles(ctx context.Context, owner uuid.UUID, all bool, state domain.FileState, limit int, cursor string) ([]domain.File, string, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 100
+	}
+	if !state.Valid() {
+		state = domain.StateActive
 	}
 	afterTime, afterID, err := domain.DecodeCursor(cursor)
 	if err != nil {
@@ -177,9 +196,14 @@ func (s *Store) ListFiles(ctx context.Context, owner uuid.UUID, all bool, limit 
 	hasCursor := afterID != uuid.Nil
 	rows, err := s.pool.Query(ctx, `SELECT `+fileColumns+` FROM files
 		WHERE ($1::boolean OR owner_id = $2)
-		  AND ($3::boolean = false OR (created_at, id) < ($4, $5))
+		  AND (
+		    $3::text = 'all'
+		    OR ($3::text = 'active' AND deleted_at IS NULL)
+		    OR ($3::text = 'deleted' AND deleted_at IS NOT NULL)
+		  )
+		  AND ($4::boolean = false OR (created_at, id) < ($5, $6))
 		ORDER BY created_at DESC, id DESC
-		LIMIT $6`, all, owner, hasCursor, afterTime, afterID, limit+1)
+		LIMIT $7`, all, owner, string(state), hasCursor, afterTime, afterID, limit+1)
 	if err != nil {
 		return nil, "", fmt.Errorf("list files: %w", err)
 	}
@@ -205,23 +229,75 @@ func (s *Store) ListFiles(ctx context.Context, owner uuid.UUID, all bool, limit 
 	return files, next, nil
 }
 
-// DeleteFile removes a file after an ownership check (unless admin) and
-// decrements the blob reference count. It reports whether the blob became
-// unreferenced and should be deleted from the blob store.
-func (s *Store) DeleteFile(ctx context.Context, id, owner uuid.UUID, admin bool) (domain.File, bool, error) {
+// SoftDeleteFile moves a file to the recycle bin. Repeated calls are
+// idempotent and return the already-deleted file.
+func (s *Store) SoftDeleteFile(ctx context.Context, id, owner uuid.UUID, admin bool, now time.Time) (domain.File, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return domain.File{}, false, fmt.Errorf("begin delete file: %w", err)
+		return domain.File{}, fmt.Errorf("begin soft delete: %w", err)
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 
-	row := tx.QueryRow(ctx, `SELECT `+fileColumns+` FROM files WHERE id = $1 FOR UPDATE`, id)
-	f, err := scanFile(row)
+	f, err := lockFile(ctx, tx, id)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.File{}, false, domain.ErrNotFound
+		return domain.File{}, err
+	}
+	if !admin && f.OwnerID != owner {
+		return domain.File{}, domain.ErrForbidden
+	}
+	if f.DeletedAt == nil {
+		deletedAt := now.UTC()
+		if _, err := tx.Exec(ctx, `UPDATE files SET deleted_at = $2 WHERE id = $1`, id, deletedAt); err != nil {
+			return domain.File{}, fmt.Errorf("soft delete file: %w", err)
 		}
-		return domain.File{}, false, fmt.Errorf("lock file: %w", err)
+		f.DeletedAt = &deletedAt
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.File{}, fmt.Errorf("commit soft delete: %w", err)
+	}
+	return f, nil
+}
+
+// RestoreFile removes a file from the recycle bin.
+func (s *Store) RestoreFile(ctx context.Context, id, owner uuid.UUID, admin bool) (domain.File, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.File{}, fmt.Errorf("begin restore: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+
+	f, err := lockFile(ctx, tx, id)
+	if err != nil {
+		return domain.File{}, err
+	}
+	if !admin && f.OwnerID != owner {
+		return domain.File{}, domain.ErrForbidden
+	}
+	if f.DeletedAt != nil {
+		if _, err := tx.Exec(ctx, `UPDATE files SET deleted_at = NULL WHERE id = $1`, id); err != nil {
+			return domain.File{}, fmt.Errorf("restore file: %w", err)
+		}
+		f.DeletedAt = nil
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.File{}, fmt.Errorf("commit restore: %w", err)
+	}
+	return f, nil
+}
+
+// PurgeFile permanently removes a file (from the recycle bin or active),
+// decrementing the blob reference count. It reports whether the blob became
+// unreferenced and should be deleted from the blob store.
+func (s *Store) PurgeFile(ctx context.Context, id, owner uuid.UUID, admin bool) (domain.File, bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.File{}, false, fmt.Errorf("begin purge file: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+
+	f, err := lockFile(ctx, tx, id)
+	if err != nil {
+		return domain.File{}, false, err
 	}
 	if !admin && f.OwnerID != owner {
 		return domain.File{}, false, domain.ErrForbidden
@@ -240,9 +316,58 @@ func (s *Store) DeleteFile(ctx context.Context, id, owner uuid.UUID, admin bool)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return domain.File{}, false, fmt.Errorf("commit delete file: %w", err)
+		return domain.File{}, false, fmt.Errorf("commit purge file: %w", err)
 	}
 	return f, orphaned, nil
+}
+
+func lockFile(ctx context.Context, tx pgx.Tx, id uuid.UUID) (domain.File, error) {
+	row := tx.QueryRow(ctx, `SELECT `+fileColumns+` FROM files WHERE id = $1 FOR UPDATE`, id)
+	f, err := scanFile(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.File{}, domain.ErrNotFound
+		}
+		return domain.File{}, fmt.Errorf("lock file: %w", err)
+	}
+	return f, nil
+}
+
+// ListExpiredDeleted returns recycle-bin entries deleted before cutoff.
+func (s *Store) ListExpiredDeleted(ctx context.Context, cutoff time.Time, limit int) ([]domain.File, error) {
+	if limit <= 0 || limit > 10000 {
+		limit = 1000
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+fileColumns+` FROM files
+		WHERE deleted_at IS NOT NULL AND deleted_at < $1
+		ORDER BY deleted_at LIMIT $2`, cutoff, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list expired trash: %w", err)
+	}
+	defer rows.Close()
+	out := make([]domain.File, 0, limit)
+	for rows.Next() {
+		f, err := scanFile(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan expired trash: %w", err)
+		}
+		out = append(out, f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list expired trash: %w", err)
+	}
+	return out, nil
+}
+
+// OwnerUsage returns the number of active files and their total plaintext
+// bytes for an owner.
+func (s *Store) OwnerUsage(ctx context.Context, owner uuid.UUID) (files int64, bytes int64, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT count(*), COALESCE(sum(size_bytes), 0)
+		FROM files WHERE owner_id = $1 AND deleted_at IS NULL`, owner).Scan(&files, &bytes)
+	if err != nil {
+		return 0, 0, fmt.Errorf("owner usage: %w", err)
+	}
+	return files, bytes, nil
 }
 
 // BlobExists reports whether a blob row exists.
@@ -313,22 +438,130 @@ func (s *Store) ListUnreferencedBlobs(ctx context.Context, olderThan time.Time, 
 	return out, nil
 }
 
+// RecordAudit appends an audit event.
+func (s *Store) RecordAudit(ctx context.Context, ev domain.AuditEvent) error {
+	var (
+		actor  *uuid.UUID
+		fileID *uuid.UUID
+		hash   []byte
+	)
+	if ev.ActorKeyID != uuid.Nil {
+		actor = &ev.ActorKeyID
+	}
+	if ev.FileID != uuid.Nil {
+		fileID = &ev.FileID
+	}
+	if ev.Hash != nil {
+		hash = ev.Hash[:]
+	}
+	_, err := s.pool.Exec(ctx, `INSERT INTO audit_events
+		(actor_key_id, action, outcome, file_id, blob_hash, size_bytes, request_id, remote_addr)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		actor, ev.Action, ev.Outcome, fileID, hash, ev.Size, ev.RequestID, ev.RemoteAddr)
+	if err != nil {
+		return fmt.Errorf("record audit event: %w", err)
+	}
+	return nil
+}
+
+// ListAudit returns audit events newest first.
+func (s *Store) ListAudit(ctx context.Context, limit int, action string, actor uuid.UUID) ([]domain.AuditEvent, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	var actorParam *uuid.UUID
+	if actor != uuid.Nil {
+		actorParam = &actor
+	}
+	rows, err := s.pool.Query(ctx, `SELECT id, created_at,
+			COALESCE(actor_key_id::text, ''), action, outcome,
+			COALESCE(file_id::text, ''), blob_hash, size_bytes,
+			COALESCE(request_id, ''), COALESCE(remote_addr, '')
+		FROM audit_events
+		WHERE ($1::text = '' OR action = $1)
+		  AND ($2::uuid IS NULL OR actor_key_id = $2)
+		ORDER BY created_at DESC, id DESC
+		LIMIT $3`, action, actorParam, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list audit events: %w", err)
+	}
+	defer rows.Close()
+	out := make([]domain.AuditEvent, 0, limit)
+	for rows.Next() {
+		var (
+			ev        domain.AuditEvent
+			actorRaw  string
+			fileRaw   string
+			hashBytes []byte
+		)
+		if err := rows.Scan(&ev.ID, &ev.CreatedAt, &actorRaw, &ev.Action, &ev.Outcome,
+			&fileRaw, &hashBytes, &ev.Size, &ev.RequestID, &ev.RemoteAddr); err != nil {
+			return nil, fmt.Errorf("scan audit event: %w", err)
+		}
+		if actorRaw != "" {
+			id, err := uuid.Parse(actorRaw)
+			if err != nil {
+				return nil, fmt.Errorf("parse audit actor: %w", err)
+			}
+			ev.ActorKeyID = id
+		}
+		if fileRaw != "" {
+			id, err := uuid.Parse(fileRaw)
+			if err != nil {
+				return nil, fmt.Errorf("parse audit file id: %w", err)
+			}
+			ev.FileID = id
+		}
+		if len(hashBytes) == 32 {
+			var h [32]byte
+			copy(h[:], hashBytes)
+			ev.Hash = &h
+		}
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list audit events: %w", err)
+	}
+	return out, nil
+}
+
+// PruneAudit deletes audit events older than cutoff.
+func (s *Store) PruneAudit(ctx context.Context, cutoff time.Time) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM audit_events WHERE created_at < $1`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("prune audit events: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// StorageStats returns the total stored (on-disk) size of all blobs.
+func (s *Store) StorageStats(ctx context.Context) (int64, error) {
+	var total int64
+	if err := s.pool.QueryRow(ctx, `SELECT COALESCE(sum(stored_bytes), 0) FROM blobs`).Scan(&total); err != nil {
+		return 0, fmt.Errorf("storage stats: %w", err)
+	}
+	return total, nil
+}
+
 // Stats aggregates database-level counters for metrics and admin commands.
 type Stats struct {
-	Files      int64
-	BlobRows   int64
-	BlobBytes  int64
-	StoredSize int64
+	ActiveFiles  int64
+	DeletedFiles int64
+	BlobRows     int64
+	BlobBytes    int64
+	StoredSize   int64
 }
 
 // Stats returns aggregate counts.
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	var st Stats
 	err := s.pool.QueryRow(ctx, `SELECT
-		(SELECT count(*) FROM files),
+		(SELECT count(*) FROM files WHERE deleted_at IS NULL),
+		(SELECT count(*) FROM files WHERE deleted_at IS NOT NULL),
 		(SELECT count(*) FROM blobs),
 		(SELECT COALESCE(sum(size_bytes), 0) FROM blobs),
-		(SELECT COALESCE(sum(stored_bytes), 0) FROM blobs)`).Scan(&st.Files, &st.BlobRows, &st.BlobBytes, &st.StoredSize)
+		(SELECT COALESCE(sum(stored_bytes), 0) FROM blobs)`).
+		Scan(&st.ActiveFiles, &st.DeletedFiles, &st.BlobRows, &st.BlobBytes, &st.StoredSize)
 	if err != nil {
 		return Stats{}, fmt.Errorf("stats: %w", err)
 	}
@@ -337,12 +570,14 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 
 func scanFile(row scanner) (domain.File, error) {
 	var (
-		f    domain.File
-		hash []byte
+		f       domain.File
+		hash    []byte
+		deleted *time.Time
 	)
-	if err := row.Scan(&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size, &hash, &f.CreatedAt); err != nil {
+	if err := row.Scan(&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size, &hash, &f.CreatedAt, &deleted); err != nil {
 		return domain.File{}, err
 	}
 	copy(f.Hash[:], hash)
+	f.DeletedAt = deleted
 	return f, nil
 }

@@ -20,6 +20,8 @@
 | `HTTP_MAX_HEADER_BYTES` | `1048576` | 请求头大小上限 |
 | `MAX_UPLOAD_BYTES` | `536870912` | 单次上传明文大小上限（512MiB，最大 100GiB） |
 | `METRICS_ENABLED` | `true` | 是否暴露 `/metrics` |
+| `HTTP_TLS_CERT` | 空 | 直接 TLS 证书路径；与 `HTTP_TLS_KEY` 必须同时设置 |
+| `HTTP_TLS_KEY` | 空 | 直接 TLS 私钥路径；启用后最低 TLS 1.2 |
 
 > 未设置 `HTTP_READ_TIMEOUT`/`HTTP_WRITE_TIMEOUT`：大文件上传下载会超过常见固定超时。慢客户端由读头超时、连接空闲超时、请求体上限与反向代理层限制共同约束。
 
@@ -46,6 +48,21 @@
 | `STORAGE_MIN_COMPRESS_BYTES` | `512` | 小于该明文字节数不压缩 |
 | `STORAGE_GC_INTERVAL` | `0` | 后台 GC 间隔；`0` 关闭（改用 cron 执行 `admin gc`） |
 | `STORAGE_GC_RETENTION` | `1h` | GC 保护窗口，必须大于一次上传的最大耗时 |
+| `STORAGE_TRASH_RETENTION` | `168h` | 回收站保留时间；到期由 GC 物理清除（`0` 表示下次 GC 立即清除） |
+| `STORAGE_VERIFY_INTERVAL` | `0` | 后台完整性校验间隔；`0` 关闭 |
+| `STORAGE_VERIFY_LIMIT` | `100` | 每轮校验的 Blob 数量（按哈希字典序续扫、循环） |
+| `AUDIT_RETENTION` | `2160h`（90 天） | 审计事件保留时间；`0` 不裁剪 |
+
+## 上传限制与配额
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `UPLOAD_CONTENT_TYPE_ALLOWLIST` | 空 | 逗号分隔的媒体类型白名单，支持 `text/*`、`image/*`；空表示不限制。未匹配返回 `400` |
+| `QUOTA_MAX_BYTES_PER_KEY` | `0` | 每个 Key 的活跃文件明文总字节上限，`0` 不限 |
+| `QUOTA_MAX_FILES_PER_KEY` | `0` | 每个 Key 的活跃文件数上限，`0` 不限 |
+| `QUOTA_MAX_STORAGE_BYTES` | `0` | 全局已存储（压缩后）字节上限，`0` 不限；仅在新 Blob 写入时检查 |
+
+> 配额统计只计算活跃文件（回收站不计入），删除到回收站后可立即释放配额；但回收站仍占用物理空间，直到清除/GC。全局配额使用新数据的明文大小做保守估算。
 
 ## 认证与限流
 
@@ -71,6 +88,8 @@
 
 - **高吞吐小文件**：`AUTH_CACHE_TTL` 保持 30s，`STORAGE_MIN_COMPRESS_BYTES` 调大（如 4096）以减少无效压缩；`DB_MAX_CONNS` 与 PostgreSQL `max_connections` 匹配。
 - **大文件/省空间**：`STORAGE_ZSTD_LEVEL` 3–6；`MAX_UPLOAD_BYTES` 按业务调整；确保 `STORAGE_DIR` 与临时目录同盘且有余量（上传峰值 ≈ 2×单文件大小）。
+- **完整性**：生产建议开启 `STORAGE_VERIFY_INTERVAL=24h` 与 `STORAGE_VERIFY_LIMIT`，并对 `storage_blob_verifications_total{result="failed"}` 告警。
+- **回收站**：按业务合规要求设置 `STORAGE_TRASH_RETENTION`；注意回收站会继续占用磁盘。
 - **稳定性**：保持 `STORAGE_FSYNC=true`；GC 保护窗口 ≥ 最大上传耗时（含慢客户端），否则可能与上传竞态。
 - **内存**：每请求使用固定缓冲区（上传 128KiB、下载 32KiB）+ zstd 窗口；并发上传数直接影响内存，建议在网关层限制并发。
 
@@ -83,6 +102,10 @@ HTTP_ADDR=127.0.0.1:8080          # 仅由同机反向代理访问
 MAX_UPLOAD_BYTES=2147483648
 STORAGE_GC_INTERVAL=1h
 STORAGE_GC_RETENTION=2h
+STORAGE_TRASH_RETENTION=168h
+STORAGE_VERIFY_INTERVAL=24h
+STORAGE_VERIFY_LIMIT=200
+QUOTA_MAX_STORAGE_BYTES=1099511627776
 LOG_LEVEL=info
 LOG_FORMAT=json
 ```
