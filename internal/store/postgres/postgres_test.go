@@ -348,3 +348,77 @@ func TestMigrateTwiceIsIdempotent(t *testing.T) {
 		t.Fatalf("expected no migrations on second run, got %v", applied)
 	}
 }
+
+func TestShares(t *testing.T) {
+	pool := testPool(t)
+	repo := New(pool)
+	ctx := context.Background()
+	owner := createKey(t, repo)
+	other := createKey(t, repo)
+
+	content := []byte("share me")
+	hash := sha256.Sum256(content)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	file := domain.File{ID: uuid.New(), OwnerID: owner.ID, Name: "share.txt", ContentType: "text/plain", Size: int64(len(content)), Hash: hash, CreatedAt: now}
+	if err := repo.CreateFile(ctx, file, domain.Blob{Hash: hash, Size: file.Size, StoredSize: 60, Codec: blob.CodecZstd}); err != nil {
+		t.Fatal(err)
+	}
+
+	token, tokenHash, prefix, err := auth.GenerateShareToken()
+	if err != nil || token == "" {
+		t.Fatalf("GenerateShareToken: %v", err)
+	}
+	expires := now.Add(time.Hour)
+	share := domain.Share{
+		ID: uuid.New(), FileID: file.ID, OwnerID: owner.ID, TokenPrefix: prefix,
+		TokenHash: tokenHash, ExpiresAt: &expires, MaxDownloads: 1, CreatedAt: now,
+	}
+	if err := repo.CreateShare(ctx, share); err != nil {
+		t.Fatalf("CreateShare: %v", err)
+	}
+
+	shares, err := repo.ListShares(ctx, owner.ID, false, &file.ID, 10)
+	if err != nil || len(shares) != 1 || shares[0].ID != share.ID {
+		t.Fatalf("ListShares = %+v, %v", shares, err)
+	}
+	if shares, _ := repo.ListShares(ctx, other.ID, false, nil, 10); len(shares) != 0 {
+		t.Fatalf("foreign owner sees shares: %+v", shares)
+	}
+	if shares, _ := repo.ListShares(ctx, other.ID, true, nil, 10); len(shares) != 1 {
+		t.Fatalf("admin listing = %+v", shares)
+	}
+
+	gotShare, gotFile, err := repo.GetShareByTokenHash(ctx, auth.HashToken(token))
+	if err != nil {
+		t.Fatalf("GetShareByTokenHash: %v", err)
+	}
+	if gotShare.ID != share.ID || gotFile.ID != file.ID {
+		t.Fatalf("resolved share/file = %+v %+v", gotShare, gotFile)
+	}
+
+	if ok, err := repo.ConsumeShareDownload(ctx, share.ID, now); err != nil || !ok {
+		t.Fatalf("first consume = %v, %v", ok, err)
+	}
+	if ok, err := repo.ConsumeShareDownload(ctx, share.ID, now); err != nil || ok {
+		t.Fatalf("second consume should fail, got %v, %v", ok, err)
+	}
+
+	if _, err := repo.RevokeShare(ctx, share.ID, other.ID, false, now); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden, got %v", err)
+	}
+	revoked, err := repo.RevokeShare(ctx, share.ID, owner.ID, false, now)
+	if err != nil || revoked.RevokedAt == nil {
+		t.Fatalf("RevokeShare = %+v, %v", revoked, err)
+	}
+	if revoked.Active(now) {
+		t.Fatal("revoked share should be inactive")
+	}
+
+	// Soft-deleted files are not resolvable through share links.
+	if _, err := repo.SoftDeleteFile(ctx, file.ID, owner.ID, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := repo.GetShareByTokenHash(ctx, auth.HashToken(token)); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after soft delete, got %v", err)
+	}
+}

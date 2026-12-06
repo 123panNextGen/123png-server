@@ -534,6 +534,145 @@ func (s *Store) PruneAudit(ctx context.Context, cutoff time.Time) (int64, error)
 	return tag.RowsAffected(), nil
 }
 
+// CreateShare inserts a signed share link record.
+func (s *Store) CreateShare(ctx context.Context, share domain.Share) error {
+	_, err := s.pool.Exec(ctx, `INSERT INTO shares
+		(id, file_id, owner_id, token_hash, token_prefix, expires_at, max_downloads, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		share.ID, share.FileID, share.OwnerID, shareTokenHash(share), share.TokenPrefix,
+		share.ExpiresAt, share.MaxDownloads, share.CreatedAt)
+	if err != nil {
+		return fmt.Errorf("insert share: %w", err)
+	}
+	return nil
+}
+
+// shareTokenHash is set by the service on the in-memory Share via TokenHash.
+// The database never stores the plaintext token.
+func shareTokenHash(share domain.Share) []byte { return share.TokenHash[:] }
+
+// ListShares returns shares visible to owner (all when all is true), optionally
+// filtered by file.
+func (s *Store) ListShares(ctx context.Context, owner uuid.UUID, all bool, fileID *uuid.UUID, limit int) ([]domain.Share, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+shareColumns+` FROM shares
+		WHERE ($1::boolean OR owner_id = $2)
+		  AND ($3::uuid IS NULL OR file_id = $3)
+		ORDER BY created_at DESC, id DESC LIMIT $4`, all, owner, fileID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list shares: %w", err)
+	}
+	defer rows.Close()
+	out := make([]domain.Share, 0, limit)
+	for rows.Next() {
+		share, err := scanShare(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan share: %w", err)
+		}
+		out = append(out, share)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list shares: %w", err)
+	}
+	return out, nil
+}
+
+// RevokeShare marks a share as revoked after an ownership check.
+func (s *Store) RevokeShare(ctx context.Context, id, owner uuid.UUID, admin bool, now time.Time) (domain.Share, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.Share{}, fmt.Errorf("begin revoke share: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	share, err := scanShare(tx.QueryRow(ctx, `SELECT `+shareColumns+` FROM shares WHERE id = $1 FOR UPDATE`, id))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Share{}, domain.ErrNotFound
+		}
+		return domain.Share{}, fmt.Errorf("lock share: %w", err)
+	}
+	if !admin && share.OwnerID != owner {
+		return domain.Share{}, domain.ErrForbidden
+	}
+	if share.RevokedAt == nil {
+		revoked := now.UTC()
+		if _, err := tx.Exec(ctx, `UPDATE shares SET revoked_at = $2 WHERE id = $1`, id, revoked); err != nil {
+			return domain.Share{}, fmt.Errorf("revoke share: %w", err)
+		}
+		share.RevokedAt = &revoked
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Share{}, fmt.Errorf("commit revoke share: %w", err)
+	}
+	return share, nil
+}
+
+// GetShareByTokenHash resolves a share token hash to its share and file. Files
+// in the recycle bin are not returned.
+func (s *Store) GetShareByTokenHash(ctx context.Context, hash [32]byte) (domain.Share, domain.File, error) {
+	row := s.pool.QueryRow(ctx, `SELECT
+			s.id, s.file_id, s.owner_id, s.token_prefix, s.expires_at, s.max_downloads,
+			s.download_count, s.created_at, s.revoked_at,
+			f.id, f.owner_id, f.name, f.content_type, f.size_bytes, f.blob_hash, f.created_at, f.deleted_at
+		FROM shares s JOIN files f ON f.id = s.file_id
+		WHERE s.token_hash = $1 AND f.deleted_at IS NULL`, hash[:])
+	var (
+		share     domain.Share
+		file      domain.File
+		expires   *time.Time
+		revoked   *time.Time
+		hashBytes []byte
+	)
+	err := row.Scan(&share.ID, &share.FileID, &share.OwnerID, &share.TokenPrefix,
+		&expires, &share.MaxDownloads, &share.DownloadCount, &share.CreatedAt, &revoked,
+		&file.ID, &file.OwnerID, &file.Name, &file.ContentType, &file.Size, &hashBytes, &file.CreatedAt, &file.DeletedAt)
+	if err == nil {
+		copy(file.Hash[:], hashBytes)
+	}
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Share{}, domain.File{}, domain.ErrNotFound
+		}
+		return domain.Share{}, domain.File{}, fmt.Errorf("get share: %w", err)
+	}
+	share.ExpiresAt = expires
+	share.RevokedAt = revoked
+	return share, file, nil
+}
+
+// ConsumeShareDownload atomically validates and increments a share's download
+// counter. It returns false when the share is expired, revoked or exhausted.
+func (s *Store) ConsumeShareDownload(ctx context.Context, id uuid.UUID, now time.Time) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE shares SET download_count = download_count + 1
+		WHERE id = $1
+		  AND revoked_at IS NULL
+		  AND (expires_at IS NULL OR expires_at > $2)
+		  AND (max_downloads = 0 OR download_count < max_downloads)`, id, now.UTC())
+	if err != nil {
+		return false, fmt.Errorf("consume share download: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+const shareColumns = `id, file_id, owner_id, token_prefix, expires_at, max_downloads, download_count, created_at, revoked_at`
+
+func scanShare(row scanner) (domain.Share, error) {
+	var (
+		share   domain.Share
+		expires *time.Time
+		revoked *time.Time
+	)
+	if err := row.Scan(&share.ID, &share.FileID, &share.OwnerID, &share.TokenPrefix,
+		&expires, &share.MaxDownloads, &share.DownloadCount, &share.CreatedAt, &revoked); err != nil {
+		return domain.Share{}, err
+	}
+	share.ExpiresAt = expires
+	share.RevokedAt = revoked
+	return share, nil
+}
+
 // StorageStats returns the total stored (on-disk) size of all blobs.
 func (s *Store) StorageStats(ctx context.Context) (int64, error) {
 	var total int64

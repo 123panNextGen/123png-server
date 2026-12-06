@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"time"
@@ -35,6 +36,10 @@ type Service interface {
 	Delete(ctx context.Context, p auth.Principal, id uuid.UUID, purge bool) error
 	Restore(ctx context.Context, p auth.Principal, id uuid.UUID) (domain.File, error)
 	BatchDelete(ctx context.Context, p auth.Principal, ids []uuid.UUID, purge bool) (service.BatchDeleteResult, error)
+	CreateShare(ctx context.Context, req service.CreateShareRequest) (service.ShareResult, error)
+	ListShares(ctx context.Context, p auth.Principal, fileID *uuid.UUID, limit int) ([]domain.Share, error)
+	RevokeShare(ctx context.Context, p auth.Principal, id uuid.UUID) (domain.Share, error)
+	DownloadShared(ctx context.Context, token string, consume bool) (service.SharedDownload, error)
 }
 
 // Options configures the API server.
@@ -105,6 +110,10 @@ func New(opts Options) (*Server, error) {
 	mux.HandleFunc("POST /api/v1/files/instant", s.require(auth.ScopeWrite, s.handleInstantUpload))
 	mux.HandleFunc("POST /api/v1/files/batch-delete", s.require(auth.ScopeWrite, s.handleBatchDelete))
 	mux.HandleFunc("GET /api/v1/files", s.require(auth.ScopeRead, s.handleList))
+	mux.HandleFunc("POST /api/v1/files/{id}/shares", s.require(auth.ScopeWrite, s.handleCreateShare))
+	mux.HandleFunc("GET /api/v1/shares", s.require(auth.ScopeRead, s.handleListShares))
+	mux.HandleFunc("DELETE /api/v1/shares/{id}", s.require(auth.ScopeWrite, s.handleRevokeShare))
+	mux.HandleFunc("GET /api/v1/shares/{token}/content", s.handleSharedDownload)
 	mux.HandleFunc("GET /api/v1/blobs/{hash}", s.require(auth.ScopeRead, s.handleByHash))
 	mux.HandleFunc("GET /api/v1/files/{id}", s.require(auth.ScopeRead, s.handleGet))
 	mux.HandleFunc("POST /api/v1/files/{id}/restore", s.require(auth.ScopeWrite, s.handleRestore))
@@ -440,14 +449,125 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = dl.Body.Close() }()
+	s.streamContent(w, r, dl.File, dl.Body)
+}
 
-	size := dl.File.Size
-	etag := dl.File.ETag()
+// handleSharedDownload serves a public share link. It intentionally has no API
+// key authentication: possession of the unguessable token is the credential.
+func (s *Server) handleSharedDownload(w http.ResponseWriter, r *http.Request) {
+	if s.limiter != nil && !s.limiter.Allow("share-ip:"+clientIP(r)) {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many requests")
+		return
+	}
+	token := r.PathValue("token")
+	consume := r.Method != http.MethodHead
+	dl, err := s.svc.DownloadShared(r.Context(), token, consume)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	defer func() { _ = dl.Body.Close() }()
+	s.streamContent(w, r, dl.File, dl.Body)
+}
+
+type createShareRequest struct {
+	ExpiresInSeconds *int64 `json:"expires_in_seconds"`
+	MaxDownloads     int64  `json:"max_downloads"`
+}
+
+func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	var req createShareRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	var expiresIn time.Duration
+	if req.ExpiresInSeconds != nil {
+		if *req.ExpiresInSeconds < 0 {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", "expires_in_seconds must not be negative")
+			return
+		}
+		expiresIn = time.Duration(*req.ExpiresInSeconds) * time.Second
+	}
+	res, err := s.svc.CreateShare(r.Context(), service.CreateShareRequest{
+		Principal:    p,
+		FileID:       id,
+		ExpiresIn:    expiresIn,
+		MaxDownloads: req.MaxDownloads,
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"share": toShareResponse(res.Share, time.Now()),
+		"token": res.Token,
+		"url":   "/api/v1/shares/" + res.Token + "/content",
+	})
+}
+
+func (s *Server) handleListShares(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	limit, err := parseIntQuery(r, "limit", 100)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	var fileID *uuid.UUID
+	if raw := r.URL.Query().Get("file_id"); raw != "" {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", "file_id must be a UUID")
+			return
+		}
+		fileID = &id
+	}
+	shares, err := s.svc.ListShares(r.Context(), p, fileID, limit)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	items := make([]shareResponse, 0, len(shares))
+	now := time.Now()
+	for _, sh := range shares {
+		items = append(items, toShareResponse(sh, now))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleRevokeShare(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	raw := r.PathValue("id")
+	id, err := uuid.Parse(raw)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "share id must be a UUID")
+		return
+	}
+	if _, err := s.svc.RevokeShare(r.Context(), p, id); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// streamContent writes a file body with ETag/Range support. The caller owns the
+// body and closes it.
+func (s *Server) streamContent(w http.ResponseWriter, r *http.Request, file domain.File, body io.ReadCloser) {
+	size := file.Size
+	etag := file.ETag()
 	h := w.Header()
 	h.Set("ETag", etag)
-	h.Set("Content-Type", dl.File.ContentType)
+	h.Set("Content-Type", file.ContentType)
 	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Content-Disposition", contentDisposition(dl.File.Name))
+	h.Set("Content-Disposition", contentDisposition(file.Name))
 	h.Set("Cache-Control", "private, max-age=0, must-revalidate")
 	h.Set("Accept-Ranges", "bytes")
 
@@ -481,24 +601,31 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	if partial {
 		w.WriteHeader(http.StatusPartialContent)
-		if seeker, ok := dl.Body.(io.Seeker); ok {
+		if seeker, ok := body.(io.Seeker); ok {
 			if _, err := seeker.Seek(start, io.SeekStart); err != nil {
-				s.logger.ErrorContext(r.Context(), "seek blob for range failed", "file_id", dl.File.ID, "error", err)
+				s.logger.ErrorContext(r.Context(), "seek blob for range failed", "file_id", file.ID, "error", err)
 				return
 			}
-		} else if _, err := io.CopyN(io.Discard, dl.Body, start); err != nil {
-			s.logger.WarnContext(r.Context(), "skip blob bytes for range failed", "file_id", dl.File.ID, "error", err)
+		} else if _, err := io.CopyN(io.Discard, body, start); err != nil {
+			s.logger.WarnContext(r.Context(), "skip blob bytes for range failed", "file_id", file.ID, "error", err)
 			return
 		}
-		if _, err := io.CopyN(w, dl.Body, length); err != nil {
-			s.logger.WarnContext(r.Context(), "stream range failed", "file_id", dl.File.ID, "error", err)
+		if _, err := io.CopyN(w, body, length); err != nil {
+			s.logger.WarnContext(r.Context(), "stream range failed", "file_id", file.ID, "error", err)
 		}
 		return
 	}
-	if _, err := io.Copy(w, dl.Body); err != nil {
+	if _, err := io.Copy(w, body); err != nil {
 		// Headers are already sent; the connection is the only signal left.
-		s.logger.WarnContext(r.Context(), "stream file failed", "file_id", dl.File.ID, "error", err)
+		s.logger.WarnContext(r.Context(), "stream file failed", "file_id", file.ID, "error", err)
 	}
+}
+
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
 }
 
 // decodeJSON decodes a small JSON body, writing an error response on failure.

@@ -29,6 +29,11 @@ import (
 const (
 	MaxBatchDelete = 1000
 	MaxVerifyLimit = 10000
+
+	// MaxShareExpiry bounds share link lifetimes (10 years).
+	MaxShareExpiry = 10 * 365 * 24 * time.Hour
+	// MaxShareDownloads bounds the download counter (1 billion).
+	MaxShareDownloads = 1_000_000_000
 )
 
 // Repository is the metadata persistence interface required by the service.
@@ -50,6 +55,11 @@ type Repository interface {
 	StorageStats(ctx context.Context) (storedBytes int64, err error)
 	RecordAudit(ctx context.Context, ev domain.AuditEvent) error
 	PruneAudit(ctx context.Context, cutoff time.Time) (int64, error)
+	CreateShare(ctx context.Context, share domain.Share) error
+	ListShares(ctx context.Context, owner uuid.UUID, all bool, fileID *uuid.UUID, limit int) ([]domain.Share, error)
+	RevokeShare(ctx context.Context, id, owner uuid.UUID, admin bool, now time.Time) (domain.Share, error)
+	GetShareByTokenHash(ctx context.Context, hash [32]byte) (domain.Share, domain.File, error)
+	ConsumeShareDownload(ctx context.Context, id uuid.UUID, now time.Time) (bool, error)
 }
 
 // Spooler creates temporary files on the blob store filesystem.
@@ -112,6 +122,8 @@ type Service struct {
 	downloadErr   *metrics.Counter
 	verifyChecked *metrics.Counter
 	verifyFailed  *metrics.Counter
+	shareServed   *metrics.Counter
+	shareFailed   *metrics.Counter
 }
 
 // New validates options and builds a Service.
@@ -174,6 +186,8 @@ func New(opts Options) (*Service, error) {
 		s.downloadErr = opts.Metrics.Counter("storage_downloads_total", "File download requests.", map[string]string{"result": "failed"})
 		s.verifyChecked = opts.Metrics.Counter("storage_blob_verifications_total", "Blob integrity checks.", map[string]string{"result": "checked"})
 		s.verifyFailed = opts.Metrics.Counter("storage_blob_verifications_total", "Blob integrity checks.", map[string]string{"result": "failed"})
+		s.shareServed = opts.Metrics.Counter("storage_share_downloads_total", "Public share downloads.", map[string]string{"result": "served"})
+		s.shareFailed = opts.Metrics.Counter("storage_share_downloads_total", "Public share downloads.", map[string]string{"result": "failed"})
 	}
 	return s, nil
 }
@@ -634,6 +648,144 @@ func publicError(err error) string {
 	}
 }
 
+// CreateShareRequest creates a signed public link for an owned file.
+type CreateShareRequest struct {
+	Principal    auth.Principal
+	FileID       uuid.UUID
+	ExpiresIn    time.Duration // 0 means the link never expires
+	MaxDownloads int64         // 0 means unlimited
+}
+
+// ShareResult contains the share metadata and the plaintext token, which is
+// only returned at creation time.
+type ShareResult struct {
+	Share domain.Share
+	Token string
+}
+
+// CreateShare creates a public share link for a file owned by the principal.
+func (s *Service) CreateShare(ctx context.Context, req CreateShareRequest) (ShareResult, error) {
+	if req.ExpiresIn < 0 || req.ExpiresIn > MaxShareExpiry {
+		return ShareResult{}, fmt.Errorf("%w: expires_in must be between 0 and %s", domain.ErrInvalid, MaxShareExpiry)
+	}
+	if req.MaxDownloads < 0 || req.MaxDownloads > MaxShareDownloads {
+		return ShareResult{}, fmt.Errorf("%w: max_downloads must be between 0 and %d", domain.ErrInvalid, MaxShareDownloads)
+	}
+	file, err := s.repo.GetFile(ctx, req.FileID)
+	if err != nil {
+		return ShareResult{}, err
+	}
+	if err := checkAccess(req.Principal, file); err != nil {
+		return ShareResult{}, err
+	}
+	if file.DeletedAt != nil {
+		return ShareResult{}, fmt.Errorf("%w: cannot share a file in the recycle bin", domain.ErrConflict)
+	}
+	token, hash, prefix, err := auth.GenerateShareToken()
+	if err != nil {
+		return ShareResult{}, err
+	}
+	now := s.now().UTC()
+	share := domain.Share{
+		ID:           s.newID(),
+		FileID:       file.ID,
+		OwnerID:      req.Principal.KeyID,
+		TokenPrefix:  prefix,
+		TokenHash:    hash,
+		MaxDownloads: req.MaxDownloads,
+		CreatedAt:    now,
+	}
+	if req.ExpiresIn > 0 {
+		expires := now.Add(req.ExpiresIn)
+		share.ExpiresAt = &expires
+	}
+	if err := s.repo.CreateShare(ctx, share); err != nil {
+		return ShareResult{}, err
+	}
+	s.audit(ctx, req.Principal, domain.ActionShareCreate, "success", &file)
+	s.logger.InfoContext(ctx, "share created",
+		"share_id", share.ID, "file_id", file.ID, "prefix", share.TokenPrefix,
+		"expires_at", share.ExpiresAt, "max_downloads", share.MaxDownloads)
+	return ShareResult{Share: share, Token: token}, nil
+}
+
+// ListShares lists shares visible to the principal, optionally for one file.
+func (s *Service) ListShares(ctx context.Context, p auth.Principal, fileID *uuid.UUID, limit int) ([]domain.Share, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	return s.repo.ListShares(ctx, p.KeyID, p.Has(auth.ScopeAdmin), fileID, limit)
+}
+
+// RevokeShare disables a share link immediately.
+func (s *Service) RevokeShare(ctx context.Context, p auth.Principal, id uuid.UUID) (domain.Share, error) {
+	share, err := s.repo.RevokeShare(ctx, id, p.KeyID, p.Has(auth.ScopeAdmin), s.now())
+	if err != nil {
+		return domain.Share{}, err
+	}
+	s.audit(ctx, p, domain.ActionShareRevoke, "success", &domain.File{ID: share.FileID})
+	return share, nil
+}
+
+// SharedDownload is an open payload for a public share link.
+type SharedDownload struct {
+	Share domain.Share
+	File  domain.File
+	Body  io.ReadCloser
+	Codec blob.Codec
+}
+
+// DownloadShared resolves a public share token and opens the payload. When
+// consume is true the download counter is incremented atomically and the link
+// becomes invalid once its limit is reached. HEAD requests pass consume=false.
+func (s *Service) DownloadShared(ctx context.Context, token string, consume bool) (sd SharedDownload, err error) {
+	defer func() {
+		if err != nil {
+			s.observe(s.shareFailed)
+			return
+		}
+		s.observe(s.shareServed)
+	}()
+	if !auth.ValidTokenShapeWithPrefix(token, auth.ShareTokenPrefix) {
+		return SharedDownload{}, domain.ErrNotFound
+	}
+	share, file, err := s.repo.GetShareByTokenHash(ctx, auth.HashToken(token))
+	if err != nil {
+		return SharedDownload{}, err
+	}
+	now := s.now()
+	if !share.Active(now) {
+		return SharedDownload{}, fmt.Errorf("%w: share link is no longer valid", domain.ErrGone)
+	}
+	if consume {
+		ok, err := s.repo.ConsumeShareDownload(ctx, share.ID, now)
+		if err != nil {
+			return SharedDownload{}, err
+		}
+		if !ok {
+			return SharedDownload{}, fmt.Errorf("%w: share link is no longer valid", domain.ErrGone)
+		}
+		share.DownloadCount++
+	}
+	body, desc, err := s.blobs.Open(ctx, file.Hash)
+	if err != nil {
+		if blob.IsNotFound(err) {
+			s.logger.ErrorContext(ctx, "share payload missing", "share_id", share.ID, "file_id", file.ID, "hash", blob.HashHex(file.Hash))
+			return SharedDownload{}, fmt.Errorf("blob payload missing for file %s", file.ID)
+		}
+		return SharedDownload{}, fmt.Errorf("open blob: %w", err)
+	}
+	if desc.Size != file.Size {
+		_ = body.Close()
+		return SharedDownload{}, fmt.Errorf("blob size mismatch for file %s", file.ID)
+	}
+	s.audit(ctx, auth.Principal{KeyID: share.OwnerID, Name: "share"}, domain.ActionShareDownload, "shared", &file)
+	return SharedDownload{Share: share, File: file, Body: body, Codec: desc.Codec}, nil
+}
+
 // GCReport summarises a garbage collection run.
 type GCReport struct {
 	BlobRowsDeleted   int
@@ -861,9 +1013,11 @@ func (s *Service) audit(ctx context.Context, p auth.Principal, action, outcome s
 	}
 	if f != nil {
 		ev.FileID = f.ID
-		hash := f.Hash
-		ev.Hash = &hash
-		ev.Size = f.Size
+		if f.Hash != ([32]byte{}) {
+			hash := f.Hash
+			ev.Hash = &hash
+			ev.Size = f.Size
+		}
 	}
 	if err := s.repo.RecordAudit(ctx, ev); err != nil {
 		s.logger.WarnContext(ctx, "record audit event failed", "action", action, "error", err)

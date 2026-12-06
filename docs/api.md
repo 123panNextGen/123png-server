@@ -215,6 +215,61 @@ Content-Type: application/json
 - 返回 `{"deleted":[...],"errors":{"<uuid>":"..."}}`；单个失败不影响其余。
 - 权限与审计与单文件删除一致。
 
+## 分享链接
+
+分享链接使用独立的 `shr_` 令牌，**无需 API Key** 即可下载；令牌明文只在创建响应中出现一次，服务端仅保存 SHA-256。
+
+### 创建
+
+```
+POST /api/v1/files/{id}/shares
+Content-Type: application/json
+
+{"expires_in_seconds": 86400, "max_downloads": 10}
+```
+
+- `expires_in_seconds`：可选，`0`/省略表示永不过期；上限 10 年。
+- `max_downloads`：可选，`0` 表示不限；上限 10 亿。
+- 仅文件所有者或 `admin` 可创建；回收站中的文件返回 `409`。
+- `201 Created`：
+
+```json
+{
+  "share": {
+    "id": "…", "file_id": "…", "token_prefix": "shr_ab12cd34",
+    "expires_at": "2026-12-07T00:00:00Z", "max_downloads": 10,
+    "download_count": 0, "created_at": "…", "active": true
+  },
+  "token": "shr_…",
+  "url": "/api/v1/shares/shr_…/content"
+}
+```
+
+> 令牌只返回这一次；丢失后需重新创建。
+
+### 公开下载
+
+```
+GET  /api/v1/shares/{token}/content
+HEAD /api/v1/shares/{token}/content
+```
+
+- 无需认证；支持 `ETag`/`If-None-Match`、单段 `Range`、`HEAD`。
+- `HEAD` 不消耗下载次数；`GET` 成功后原子递增计数。
+- 过期、撤销或次数耗尽返回 `410 Gone`；令牌无效返回 `404`。
+- 文件进入回收站后链接立即不可用（`404`）；恢复后重新可用。
+- 公开下载按来源 IP 复用令牌桶限流（与 API Key 共享速率配置）。
+
+### 列表与撤销
+
+```
+GET    /api/v1/shares?file_id=<uuid>&limit=100
+DELETE /api/v1/shares/{id}
+```
+
+- 列表只返回元数据（含 `download_count`、`active`），**不返回令牌**；普通 Key 仅自己的分享，`admin` 可查看全部。
+- 撤销立即生效，返回 `204`；重复撤销幂等。
+
 ## 恢复
 
 ```

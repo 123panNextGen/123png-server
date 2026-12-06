@@ -6,17 +6,18 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)](go.mod)
 
-> 当前版本为 `v0.2`：在 `v0.1` 基础框架上补齐了 Range 下载、秒传、回收站、批量操作、配额、审计日志、直接 TLS、后台完整性校验、MIME 白名单与备份/恢复工具。剩余路线见 [TODO.md](TODO.md)。
+> 当前版本为 `v0.3`：在 v0.2 基础上新增**签名分享链接**（过期时间、下载次数限制、可撤销）。剩余路线见 [TODO.md](TODO.md)。
 
 ## 特性
 
 - **内容去重**：以明文 SHA-256 为内容地址，相同内容在磁盘与数据库中只保存一份；文件记录与物理 Blob 分离，删除最后一个引用时才回收数据。
 - **秒传**：`HEAD /api/v1/blobs/{hash}` 预检 + `POST /api/v1/files/instant` 直接创建文件记录。仅允许对**自己已拥有**的内容秒传，避免跨租户探测/窃取。
+- **签名分享**：为文件创建 `shr_` 令牌链接，支持过期时间与最大下载次数；令牌仅存 SHA-256，可随时撤销，公开下载无需 API Key，支持 `Range`/`ETag`。
 - **自适应压缩**：默认 zstd（级别可配），压缩无收益或小于阈值时自动回退为原文；每个 Blob 自带描述头。
 - **Range 下载**：支持单段 `Range`（含后缀范围）、`If-Range`、`206/416`，raw Blob 直接 seek，zstd Blob 流式跳过。
 - **可靠写入**：上传全程流式落盘、临时文件 + `fsync` + 原子 rename；读取校验头部，离线 `verify` 校验全量哈希；GC 回收崩溃残留与无引用数据（带保护窗口）。
 - **回收站**：软删除默认保留 `STORAGE_TRASH_RETENTION`（默认 7 天），可随时 `restore`，支持 `purge` 立即物理删除与批量删除；GC 到期自动清空。
-- **审计日志**：上传/秒传/下载/删除/恢复/清除均落库（actor、文件、哈希、大小、request id、来源 IP），`admin audit` 可检索，按 `AUDIT_RETENTION` 自动裁剪。
+- **审计日志**：上传/秒传/下载/删除/恢复/清除/分享创建/撤销/分享下载均落库（actor、文件、哈希、大小、request id、来源 IP），`admin audit` 可检索，按 `AUDIT_RETENTION` 自动裁剪。
 - **配额**：按 Key 的文件数/字节数配额与全局存储上限（0 表示不限制），超限返回 `507`。
 - **安全默认**：仅存 API Key 的 SHA-256（明文只出现一次）、`crypto/rand`、常量时间比较、作用域、按 Key 令牌桶限流、文件名/媒体类型白名单/大小校验、结构化日志脱敏。
 - **可观测**：`/healthz`、`/readyz`、Prometheus `/metrics`（HTTP、上传/下载、GC、完整性校验），后台定期抽样校验 Blob。
@@ -84,6 +85,10 @@ make build
 | `POST` | `/api/v1/files/{id}/restore` | `write` | 从回收站恢复 |
 | `DELETE` | `/api/v1/files/{id}[?purge=true]` | `write` | 软删除或立即清除 |
 | `GET`/`HEAD` | `/api/v1/blobs/{hash}` | `read` | 秒传预检（仅限自己拥有的内容） |
+| `POST` | `/api/v1/files/{id}/shares` | `write` | 创建分享链接（过期/次数限制） |
+| `GET` | `/api/v1/shares?file_id=` | `read` | 列出自己的分享（不返回令牌） |
+| `DELETE` | `/api/v1/shares/{id}` | `write` | 撤销分享 |
+| `GET`/`HEAD` | `/api/v1/shares/{token}/content` | 公开 | 通过分享令牌下载（支持 Range） |
 | `GET` | `/api/v1/whoami` | `read` | 当前 Key 信息 |
 | `GET` | `/healthz` `/readyz` `/metrics` | - | 存活/就绪/指标 |
 
@@ -167,7 +172,7 @@ scripts/              # 容器入口、smoke、备份/恢复
 
 - [架构与请求流程](docs/architecture.md)
 - [存储与去重设计](docs/storage.md)
-- [HTTP API](docs/api.md)
+- [HTTP API（含分享链接）](docs/api.md)
 - [配置参考](docs/configuration.md)
 - [运维手册（含备份/恢复）](docs/operations.md)
 - [CI/CD](docs/ci-cd.md)

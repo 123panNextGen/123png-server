@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- 签名分享链接（`shr_` 令牌）：过期时间、最大下载次数、撤销、公开 Range 下载、审计；令牌仅存 SHA-256。
+- 迁移 `0003_shares.sql`；分享管理 API 与 smoke 覆盖。
+
 ### Planned
 
 见 [TODO.md](TODO.md)。

@@ -24,6 +24,10 @@ var (
 	ErrTooLarge  = errors.New("too large")
 	// ErrQuota indicates that a per-key or global storage quota was exceeded.
 	ErrQuota = errors.New("quota exceeded")
+	// ErrGone indicates a share link that existed but is expired, revoked or
+	// exhausted. It is distinct from ErrNotFound so token holders get a useful
+	// 410 response without revealing other content.
+	ErrGone = errors.New("gone")
 )
 
 // File is a logical file entry. Multiple files may reference the same Blob.
@@ -83,13 +87,47 @@ type Blob struct {
 
 // Audit actions recorded by the service.
 const (
-	ActionFileUpload   = "file.upload"
-	ActionFileInstant  = "file.instant"
-	ActionFileDownload = "file.download"
-	ActionFileDelete   = "file.delete"
-	ActionFileRestore  = "file.restore"
-	ActionFilePurge    = "file.purge"
+	ActionFileUpload    = "file.upload"
+	ActionFileInstant   = "file.instant"
+	ActionFileDownload  = "file.download"
+	ActionFileDelete    = "file.delete"
+	ActionFileRestore   = "file.restore"
+	ActionFilePurge     = "file.purge"
+	ActionShareCreate   = "share.create"
+	ActionShareRevoke   = "share.revoke"
+	ActionShareDownload = "share.download"
 )
+
+// Share is a signed public link to a file. Only the hash of the bearer token
+// is persisted; the plaintext token is returned once at creation time.
+type Share struct {
+	ID          uuid.UUID
+	FileID      uuid.UUID
+	OwnerID     uuid.UUID
+	TokenPrefix string
+	// TokenHash is the SHA-256 of the plaintext token. It is populated by the
+	// service for persistence and never exposed by the API.
+	TokenHash     [32]byte
+	ExpiresAt     *time.Time
+	MaxDownloads  int64
+	DownloadCount int64
+	CreatedAt     time.Time
+	RevokedAt     *time.Time
+}
+
+// Active reports whether the share may serve a download at now.
+func (s Share) Active(now time.Time) bool {
+	if s.RevokedAt != nil {
+		return false
+	}
+	if s.ExpiresAt != nil && !now.Before(*s.ExpiresAt) {
+		return false
+	}
+	if s.MaxDownloads > 0 && s.DownloadCount >= s.MaxDownloads {
+		return false
+	}
+	return true
+}
 
 // AuditEvent is an append-only security/operations record.
 type AuditEvent struct {

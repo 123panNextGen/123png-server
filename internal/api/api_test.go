@@ -33,6 +33,7 @@ type fakeService struct {
 	data      map[uuid.UUID][]byte
 	hashes    map[[32]byte]bool
 	blobSizes map[[32]byte]int64
+	shares    map[uuid.UUID]domain.Share
 	max       int64
 	quota     int64
 }
@@ -43,6 +44,7 @@ func newFakeService(max int64) *fakeService {
 		data:      make(map[uuid.UUID][]byte),
 		hashes:    make(map[[32]byte]bool),
 		blobSizes: make(map[[32]byte]int64),
+		shares:    make(map[uuid.UUID]domain.Share),
 		max:       max,
 	}
 }
@@ -249,6 +251,99 @@ func (f *fakeService) UploadExisting(_ context.Context, req service.InstantUploa
 	f.hashes[req.Hash] = true
 	f.blobSizes[req.Hash] = source.Size
 	return service.UploadResult{File: file, FileCreated: true, BlobCreated: false}, nil
+}
+
+func (f *fakeService) CreateShare(_ context.Context, req service.CreateShareRequest) (service.ShareResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	file, ok := f.files[req.FileID]
+	if !ok || file.OwnerID != req.Principal.KeyID {
+		return service.ShareResult{}, domain.ErrNotFound
+	}
+	if file.DeletedAt != nil {
+		return service.ShareResult{}, domain.ErrConflict
+	}
+	token, hash, prefix, err := auth.GenerateShareToken()
+	if err != nil {
+		return service.ShareResult{}, err
+	}
+	now := time.Now().UTC()
+	share := domain.Share{
+		ID: uuid.New(), FileID: file.ID, OwnerID: req.Principal.KeyID,
+		TokenPrefix: prefix, TokenHash: hash, MaxDownloads: req.MaxDownloads, CreatedAt: now,
+	}
+	if req.ExpiresIn > 0 {
+		expires := now.Add(req.ExpiresIn)
+		share.ExpiresAt = &expires
+	}
+	f.shares[share.ID] = share
+	return service.ShareResult{Share: share, Token: token}, nil
+}
+
+func (f *fakeService) ListShares(_ context.Context, p auth.Principal, fileID *uuid.UUID, limit int) ([]domain.Share, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]domain.Share, 0, len(f.shares))
+	for _, sh := range f.shares {
+		if !p.Has(auth.ScopeAdmin) && sh.OwnerID != p.KeyID {
+			continue
+		}
+		if fileID != nil && sh.FileID != *fileID {
+			continue
+		}
+		out = append(out, sh)
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (f *fakeService) RevokeShare(_ context.Context, p auth.Principal, id uuid.UUID) (domain.Share, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	share, ok := f.shares[id]
+	if !ok {
+		return domain.Share{}, domain.ErrNotFound
+	}
+	if !p.Has(auth.ScopeAdmin) && share.OwnerID != p.KeyID {
+		return domain.Share{}, domain.ErrForbidden
+	}
+	now := time.Now().UTC()
+	share.RevokedAt = &now
+	f.shares[id] = share
+	return share, nil
+}
+
+func (f *fakeService) DownloadShared(_ context.Context, token string, consume bool) (service.SharedDownload, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	hash := auth.HashToken(token)
+	var share domain.Share
+	found := false
+	for _, sh := range f.shares {
+		if sh.TokenHash == hash {
+			share, found = sh, true
+			break
+		}
+	}
+	if !found {
+		return service.SharedDownload{}, domain.ErrNotFound
+	}
+	if !share.Active(time.Now().UTC()) {
+		return service.SharedDownload{}, domain.ErrGone
+	}
+	file, ok := f.files[share.FileID]
+	if !ok || file.DeletedAt != nil {
+		return service.SharedDownload{}, domain.ErrNotFound
+	}
+	if consume {
+		share.DownloadCount++
+		f.shares[share.ID] = share
+	}
+	return service.SharedDownload{
+		Share: share, File: file, Body: io.NopCloser(bytes.NewReader(f.data[file.ID])),
+	}, nil
 }
 
 func (f *fakeService) HasHash(_ context.Context, p auth.Principal, hash [32]byte) (int64, bool, error) {
@@ -884,5 +979,124 @@ func TestQuotaErrorMapping(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &body)
 	if body.Error.Code != "quota_exceeded" {
 		t.Fatalf("code = %q", body.Error.Code)
+	}
+}
+
+type shareCreateResponse struct {
+	Share shareResponse `json:"share"`
+	Token string        `json:"token"`
+	URL   string        `json:"url"`
+}
+
+func (a *testAPI) publicRequest(t *testing.T, method, path string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, nil)
+	rec := httptest.NewRecorder()
+	a.server.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestShareLinks(t *testing.T) {
+	t.Parallel()
+	api := newTestAPI(t, testAPIOptions{})
+	rec := api.request(t, http.MethodPost, "/api/v1/files", bytes.NewReader([]byte("shared via link")), map[string]string{
+		"X-File-Name": "shared.txt",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload = %d", rec.Code)
+	}
+	file := decodeJSON[fileResponse](t, rec)
+
+	body, _ := json.Marshal(map[string]any{"expires_in_seconds": 3600, "max_downloads": 2})
+	rec = api.request(t, http.MethodPost, "/api/v1/files/"+file.ID.String()+"/shares", bytes.NewReader(body), nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create share = %d body=%s", rec.Code, rec.Body.String())
+	}
+	created := decodeJSON[shareCreateResponse](t, rec)
+	if !strings.HasPrefix(created.Token, auth.ShareTokenPrefix) {
+		t.Fatalf("token = %q", created.Token)
+	}
+	if created.URL != "/api/v1/shares/"+created.Token+"/content" {
+		t.Fatalf("url = %q", created.URL)
+	}
+	if !created.Share.Active || created.Share.MaxDownloads != 2 {
+		t.Fatalf("share = %+v", created.Share)
+	}
+
+	// Public access needs no API key. HEAD does not consume the budget.
+	rec = api.publicRequest(t, http.MethodHead, created.URL)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Length") != "15" {
+		t.Fatalf("public HEAD = %d len=%q", rec.Code, rec.Header().Get("Content-Length"))
+	}
+	for i := 0; i < 2; i++ {
+		rec = api.publicRequest(t, http.MethodGet, created.URL)
+		if rec.Code != http.StatusOK || rec.Body.String() != "shared via link" {
+			t.Fatalf("public GET %d = %d %q", i, rec.Code, rec.Body.String())
+		}
+	}
+	rec = api.publicRequest(t, http.MethodGet, created.URL)
+	if rec.Code != http.StatusGone {
+		t.Fatalf("exhausted share = %d", rec.Code)
+	}
+
+	// Listing hides tokens and shows counters.
+	rec = api.request(t, http.MethodGet, "/api/v1/shares?file_id="+file.ID.String(), nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list shares = %d", rec.Code)
+	}
+	if bytes.Contains(rec.Body.Bytes(), []byte(created.Token)) {
+		t.Fatal("share token leaked in listing")
+	}
+	var listed struct {
+		Items []shareResponse `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Items) != 1 || listed.Items[0].DownloadCount != 2 || listed.Items[0].Active {
+		t.Fatalf("listed = %+v", listed.Items)
+	}
+
+	// Revocation is owner-only and immediate.
+	other := newTestAPI(t, testAPIOptions{})
+	other.server.svc = api.svc
+	if rec = other.request(t, http.MethodDelete, "/api/v1/shares/"+created.Share.ID.String(), nil, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("foreign revoke = %d", rec.Code)
+	}
+	if rec = api.request(t, http.MethodDelete, "/api/v1/shares/"+created.Share.ID.String(), nil, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("revoke = %d", rec.Code)
+	}
+	if rec = api.publicRequest(t, http.MethodGet, created.URL); rec.Code != http.StatusGone {
+		t.Fatalf("revoked share = %d", rec.Code)
+	}
+}
+
+func TestShareValidationAndTrash(t *testing.T) {
+	t.Parallel()
+	api := newTestAPI(t, testAPIOptions{})
+	rec := api.request(t, http.MethodPost, "/api/v1/files", bytes.NewReader([]byte("trash share")), map[string]string{
+		"X-File-Name": "a.txt",
+	})
+	file := decodeJSON[fileResponse](t, rec)
+
+	// Negative expiry is rejected.
+	body, _ := json.Marshal(map[string]any{"expires_in_seconds": -1})
+	if rec = api.request(t, http.MethodPost, "/api/v1/files/"+file.ID.String()+"/shares", bytes.NewReader(body), nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("negative expiry = %d", rec.Code)
+	}
+	// Unknown file.
+	body, _ = json.Marshal(map[string]any{})
+	if rec = api.request(t, http.MethodPost, "/api/v1/files/"+uuid.New().String()+"/shares", bytes.NewReader(body), nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown file share = %d", rec.Code)
+	}
+
+	// Once the file is in the recycle bin the link stops working.
+	rec = api.request(t, http.MethodPost, "/api/v1/files/"+file.ID.String()+"/shares", bytes.NewReader(body), nil)
+	created := decodeJSON[shareCreateResponse](t, rec)
+	if rec = api.request(t, http.MethodDelete, "/api/v1/files/"+file.ID.String(), nil, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("soft delete = %d", rec.Code)
+	}
+	if rec = api.publicRequest(t, http.MethodGet, created.URL); rec.Code != http.StatusNotFound {
+		t.Fatalf("trashed share = %d", rec.Code)
 	}
 }

@@ -54,6 +54,13 @@ internal/domain  → 仅 uuid + blob.Codec
 3. 配额检查后直接插入 `files` 行（`INSERT blobs ... ON CONFLICT ref_count+1`），不传输字节；审计 `file.instant`。
 4. 同样支持 `file_id` 幂等重试。
 
+### 分享链接 `POST /api/v1/files/{id}/shares`
+
+1. 校验所有权与文件状态（回收站拒绝）；生成 `shr_` 令牌（256-bit），仅保存 SHA-256 与展示前缀。
+2. 可选过期时间/最大下载次数；审计 `share.create`，令牌只在响应中返回一次。
+3. 公开下载 `GET /api/v1/shares/{token}/content`：按令牌哈希解析 → 校验未撤销/未过期/未耗尽 → `UPDATE ... download_count+1` 原子消费（HEAD 不消费）→ 打开 Blob 流式返回，复用 Range/ETag 逻辑。
+4. 文件软删除后链接不可解析；清除文件时 `ON DELETE CASCADE` 删除分享记录。审计 `share.download`（actor 为分享所有者，outcome=shared）与 `share.revoke`。
+
 ### 回收站与清除
 
 - 默认删除是软删除：`files.deleted_at` 置为当前时间，**不改变引用计数**；列表默认排除，`state=deleted` 可查看自己的回收站（admin 可跨租户）。
@@ -93,6 +100,7 @@ internal/domain  → 仅 uuid + blob.Codec
 api_keys(id PK, name, key_hash UNIQUE, key_prefix, scopes text[], created_at, revoked_at)
 blobs(hash PK bytea(32), size_bytes, stored_bytes, codec smallint, ref_count, created_at)
 files(id PK, owner_id FK→api_keys, blob_hash FK→blobs, name, content_type, size_bytes, created_at, deleted_at)
+shares(id PK, file_id FK→files, owner_id FK→api_keys, token_hash UNIQUE, token_prefix, expires_at, max_downloads, download_count, created_at, revoked_at)
 audit_events(id PK, created_at, actor_key_id, action, outcome, file_id, blob_hash, size_bytes, request_id, remote_addr, details)
 ```
 

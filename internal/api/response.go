@@ -35,6 +35,41 @@ type listResponse struct {
 	NextCursor string         `json:"next_cursor,omitempty"`
 }
 
+type shareResponse struct {
+	ID            uuid.UUID  `json:"id"`
+	FileID        uuid.UUID  `json:"file_id"`
+	TokenPrefix   string     `json:"token_prefix"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	MaxDownloads  int64      `json:"max_downloads"`
+	DownloadCount int64      `json:"download_count"`
+	CreatedAt     time.Time  `json:"created_at"`
+	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
+	Active        bool       `json:"active"`
+}
+
+func toShareResponse(s domain.Share, now time.Time) shareResponse {
+	var expires, revoked *time.Time
+	if s.ExpiresAt != nil {
+		t := s.ExpiresAt.UTC()
+		expires = &t
+	}
+	if s.RevokedAt != nil {
+		t := s.RevokedAt.UTC()
+		revoked = &t
+	}
+	return shareResponse{
+		ID:            s.ID,
+		FileID:        s.FileID,
+		TokenPrefix:   s.TokenPrefix,
+		ExpiresAt:     expires,
+		MaxDownloads:  s.MaxDownloads,
+		DownloadCount: s.DownloadCount,
+		CreatedAt:     s.CreatedAt.UTC(),
+		RevokedAt:     revoked,
+		Active:        s.Active(now),
+	}
+}
+
 type errorResponse struct {
 	Error errorDetail `json:"error"`
 }
@@ -98,6 +133,8 @@ func classify(err error) (status int, code, msg string) {
 		return http.StatusBadRequest, "invalid_request", err.Error()
 	case errors.Is(err, domain.ErrTooLarge), errors.As(err, &maxBytes):
 		return http.StatusRequestEntityTooLarge, "too_large", "request body exceeds the upload limit"
+	case errors.Is(err, domain.ErrGone):
+		return http.StatusGone, "gone", err.Error()
 	case errors.Is(err, domain.ErrQuota):
 		return http.StatusInsufficientStorage, "quota_exceeded", err.Error()
 	case errors.Is(err, domain.ErrConflict):

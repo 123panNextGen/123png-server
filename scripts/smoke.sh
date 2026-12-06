@@ -85,6 +85,24 @@ echo "==> hash probe (owner scoped)"
 code="$(status_code -I -H "$AUTH" "$BASE_URL/api/v1/blobs/$file_hash")"
 [ "$code" = "200" ] || fail "hash probe returned $code"
 
+echo "==> share link"
+code="$(curl -sS -o "$workdir/share.json" -w '%{http_code}' \
+  -X POST "$BASE_URL/api/v1/files/$file_id/shares" \
+  -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"expires_in_seconds": 3600, "max_downloads": 1}')"
+[ "$code" = "201" ] || fail "share create returned $code: $(cat "$workdir/share.json")"
+share_token="$(json_field token < "$workdir/share.json")"
+share_id="$(json_field id < "$workdir/share.json")"
+[ -n "$share_token" ] || fail "share response has no token"
+share_url="$BASE_URL/api/v1/shares/$share_token/content"
+curl -fsS "$share_url" -o "$workdir/share.bin" || fail "public share download failed"
+share_sha="$(sha256sum "$workdir/share.bin" | cut -d' ' -f1)"
+[ "$sha_before" = "$share_sha" ] || fail "share checksum mismatch"
+code="$(status_code "$share_url")"
+[ "$code" = "410" ] || fail "exhausted share returned $code (expected 410)"
+code="$(status_code -X DELETE -H "$AUTH" "$BASE_URL/api/v1/shares/$share_id")"
+[ "$code" = "204" ] || fail "revoke share returned $code"
+
 echo "==> metadata and list"
 code="$(status_code -H "$AUTH" "$BASE_URL/api/v1/files/$file_id")"
 [ "$code" = "200" ] || fail "metadata returned $code"

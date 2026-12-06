@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,12 +27,14 @@ type fakeRepo struct {
 	files  map[uuid.UUID]domain.File
 	blobs  map[[32]byte]domain.Blob
 	audits []domain.AuditEvent
+	shares map[uuid.UUID]domain.Share
 }
 
 func newFakeRepo() *fakeRepo {
 	return &fakeRepo{
-		files: make(map[uuid.UUID]domain.File),
-		blobs: make(map[[32]byte]domain.Blob),
+		files:  make(map[uuid.UUID]domain.File),
+		blobs:  make(map[[32]byte]domain.Blob),
+		shares: make(map[uuid.UUID]domain.Share),
 	}
 }
 
@@ -212,6 +215,78 @@ func (r *fakeRepo) OwnerUsage(_ context.Context, owner uuid.UUID) (int64, int64,
 		}
 	}
 	return files, bytes, nil
+}
+
+func (r *fakeRepo) CreateShare(_ context.Context, share domain.Share) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.shares[share.ID] = share
+	return nil
+}
+
+func (r *fakeRepo) ListShares(_ context.Context, owner uuid.UUID, all bool, fileID *uuid.UUID, limit int) ([]domain.Share, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.Share, 0, len(r.shares))
+	for _, sh := range r.shares {
+		if !all && sh.OwnerID != owner {
+			continue
+		}
+		if fileID != nil && sh.FileID != *fileID {
+			continue
+		}
+		out = append(out, sh)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (r *fakeRepo) RevokeShare(_ context.Context, id, owner uuid.UUID, admin bool, now time.Time) (domain.Share, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	share, ok := r.shares[id]
+	if !ok {
+		return domain.Share{}, domain.ErrNotFound
+	}
+	if !admin && share.OwnerID != owner {
+		return domain.Share{}, domain.ErrForbidden
+	}
+	if share.RevokedAt == nil {
+		revoked := now
+		share.RevokedAt = &revoked
+		r.shares[id] = share
+	}
+	return share, nil
+}
+
+func (r *fakeRepo) GetShareByTokenHash(_ context.Context, hash [32]byte) (domain.Share, domain.File, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, sh := range r.shares {
+		if sh.TokenHash == hash {
+			file, ok := r.files[sh.FileID]
+			if !ok || file.DeletedAt != nil {
+				return domain.Share{}, domain.File{}, domain.ErrNotFound
+			}
+			return sh, file, nil
+		}
+	}
+	return domain.Share{}, domain.File{}, domain.ErrNotFound
+}
+
+func (r *fakeRepo) ConsumeShareDownload(_ context.Context, id uuid.UUID, now time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	share, ok := r.shares[id]
+	if !ok || !share.Active(now) {
+		return false, nil
+	}
+	share.DownloadCount++
+	r.shares[id] = share
+	return true, nil
 }
 
 func (r *fakeRepo) StorageStats(context.Context) (int64, error) {
@@ -987,4 +1062,98 @@ func TestVerifyBlobs(t *testing.T) {
 	if report.Failed != 1 {
 		t.Fatalf("failed = %d, report = %+v", report.Failed, report)
 	}
+}
+
+func TestShareLifecycle(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	p := e.principal()
+	file := e.upload(t, p, "share.txt", "shared content").File
+
+	res, err := e.svc.CreateShare(context.Background(), CreateShareRequest{
+		Principal: p, FileID: file.ID, ExpiresIn: time.Hour, MaxDownloads: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateShare: %v", err)
+	}
+	if res.Token == "" || res.Share.TokenPrefix == "" || !strings.HasPrefix(res.Token, auth.ShareTokenPrefix) {
+		t.Fatalf("unexpected share result: %+v", res)
+	}
+
+	// HEAD does not consume the download budget.
+	head, err := e.svc.DownloadShared(context.Background(), res.Token, false)
+	if err != nil {
+		t.Fatalf("HEAD share: %v", err)
+	}
+	_ = head.Body.Close()
+	if head.Share.DownloadCount != 0 {
+		t.Fatalf("HEAD consumed budget: %+v", head.Share)
+	}
+
+	dl, err := e.svc.DownloadShared(context.Background(), res.Token, true)
+	if err != nil {
+		t.Fatalf("GET share: %v", err)
+	}
+	body, _ := io.ReadAll(dl.Body)
+	_ = dl.Body.Close()
+	if string(body) != "shared content" {
+		t.Fatalf("content = %q", body)
+	}
+	// Limit reached.
+	if _, err := e.svc.DownloadShared(context.Background(), res.Token, true); !errors.Is(err, domain.ErrGone) {
+		t.Fatalf("expected ErrGone, got %v", err)
+	}
+
+	shares, err := e.svc.ListShares(context.Background(), p, &file.ID, 10)
+	if err != nil || len(shares) != 1 {
+		t.Fatalf("list shares = %d, %v", len(shares), err)
+	}
+	if _, err := e.svc.RevokeShare(context.Background(), otherPrincipal(), res.Share.ID); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden revoke, got %v", err)
+	}
+	if _, err := e.svc.RevokeShare(context.Background(), p, res.Share.ID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if _, err := e.svc.DownloadShared(context.Background(), res.Token, false); !errors.Is(err, domain.ErrGone) {
+		t.Fatalf("revoked share should be gone, got %v", err)
+	}
+
+	// Share creation is owner-only and refuses recycle-bin files.
+	if _, err := e.svc.CreateShare(context.Background(), CreateShareRequest{
+		Principal: otherPrincipal(), FileID: file.ID,
+	}); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden, got %v", err)
+	}
+	if err := e.svc.Delete(context.Background(), p, file.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.CreateShare(context.Background(), CreateShareRequest{Principal: p, FileID: file.ID}); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("expected ErrConflict, got %v", err)
+	}
+}
+
+func TestShareExpiry(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	p := e.principal()
+	file := e.upload(t, p, "expire.txt", "expiring content").File
+	res, err := e.svc.CreateShare(context.Background(), CreateShareRequest{
+		Principal: p, FileID: file.ID, ExpiresIn: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.now = e.now.Add(2 * time.Hour)
+	if _, err := e.svc.DownloadShared(context.Background(), res.Token, true); !errors.Is(err, domain.ErrGone) {
+		t.Fatalf("expected ErrGone, got %v", err)
+	}
+	if _, err := e.svc.DownloadShared(context.Background(), "shr_not-a-token", false); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for bad token, got %v", err)
+	}
+}
+
+func otherPrincipal() auth.Principal {
+	return auth.Principal{KeyID: uuid.New(), Name: "other", Scopes: map[auth.Scope]bool{
+		auth.ScopeRead: true, auth.ScopeWrite: true,
+	}}
 }
