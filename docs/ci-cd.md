@@ -12,6 +12,16 @@
 | `vuln` | `govulncheck ./...` 扫描已知漏洞 |
 | `docker` | 构建镜像（不推送），使用 BuildKit 缓存 |
 
+### CodeQL
+
+仓库使用 GitHub **CodeQL 默认配置（default setup）** 进行代码扫描，由 GitHub 自动调度，无需工作流。
+
+- 不要同时启用 advanced configuration（自定义 `codeql.yml`）：GitHub 会拒绝上传并报
+  `CodeQL analyses from advanced configurations cannot be processed when the default setup is enabled`。
+- 如确需自定义查询/构建（advanced configuration），请先在
+  **Settings → Code security → Code scanning → CodeQL analysis** 中关闭 default setup，
+  再重新加入自定义工作流。两者只能二选一。
+
 集成测试通过 `TEST_DATABASE_URL` 启用；未设置时自动 `t.Skip`，本地无数据库也能跑单元测试：
 
 ```bash
