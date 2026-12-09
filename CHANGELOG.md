@@ -4,14 +4,12 @@
 
 ## [Unreleased]
 
-### Changed
+### Added
 
+- `admin verify` 默认双向一致性检查：新增 `ListBlobsAfter` 游标遍历，检测 DB 有行但物理 Blob 缺失/大小不符；支持 `-disk`/`-db` 单独运行。
 - 性能：上传路径复用 spool 阶段计算的 SHA-256（`PutTrusted`），避免第二次全量哈希；Service 上传基准约 6.7ms → 3.2ms（4MiB）。
 - 性能：zstd 编码器启用低内存模式，上传/Blob 缓冲改为 64KiB/256KiB 并复用；不可压缩内容采样预判后跳过压缩，4MiB 不可压缩写入约 6.1ms → 4.4ms。
 - 新增 `internal/storage/blob/benchmark_test.go`、`internal/service/benchmark_test.go` 与性能基线文档。
-
-### Added
-
 - API Key 生命周期：可选 `expires_at`（迁移 0006）、逐次鉴权过期检查、单事务原子轮换（`POST /me/api-keys/{id}/rotate`、`admin rotate-key`）、`admin create-key -expires-in`。
 - `admin list-keys` 显示到期时间与 `expired` 状态；审计新增 `key.rotate`。
 - OpenAPI/smoke/测试覆盖 Key 过期与轮换。

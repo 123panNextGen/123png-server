@@ -737,3 +737,30 @@ func TestUploadSessionLifecycle(t *testing.T) {
 		t.Fatalf("session after delete = %v", err)
 	}
 }
+
+func TestListBlobsAfter(t *testing.T) {
+	pool := testPool(t)
+	repo := New(pool)
+	ctx := context.Background()
+	var hashes [][32]byte
+	for i := 1; i <= 3; i++ {
+		var h [32]byte
+		h[0] = byte(i)
+		hashes = append(hashes, h)
+		if _, err := pool.Exec(ctx, `INSERT INTO blobs (hash,size_bytes,stored_bytes,codec,ref_count,created_at)
+			VALUES ($1,$2,$3,0,1,now())`, h[:], i*10, i*20); err != nil {
+			t.Fatalf("insert blob %d: %v", i, err)
+		}
+	}
+	first, err := repo.ListBlobsAfter(ctx, nil, 2)
+	if err != nil || len(first) != 2 || first[0].Hash != hashes[0] || first[1].Hash != hashes[1] {
+		t.Fatalf("first page = %+v, %v", first, err)
+	}
+	next, err := repo.ListBlobsAfter(ctx, &first[1].Hash, 2)
+	if err != nil || len(next) != 1 || next[0].Hash != hashes[2] {
+		t.Fatalf("next page = %+v, %v", next, err)
+	}
+	if next[0].Size != 30 || next[0].StoredSize != 60 {
+		t.Fatalf("blob fields = %+v", next[0])
+	}
+}

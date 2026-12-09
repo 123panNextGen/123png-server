@@ -812,9 +812,14 @@ func parseAuditTime(v string, now time.Time) (time.Time, error) {
 
 func cmdVerify(args []string) error {
 	fs := flags("verify")
-	limit := fs.Int("limit", 0, "stop after N blobs (0 = all)")
+	limit := fs.Int("limit", 0, "stop after N blobs per pass (0 = all)")
+	checkDisk := fs.Bool("disk", true, "verify payload files on disk (hash + size)")
+	checkDB := fs.Bool("db", true, "check every DB blob row has a readable payload file")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if !*checkDisk && !*checkDB {
+		return errors.New("at least one of -disk or -db must be enabled")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -823,27 +828,73 @@ func cmdVerify(args []string) error {
 		return err
 	}
 	defer closeFn()
-	checked, failed := 0, 0
-	err = e.store.Scan(ctx, func(hash [32]byte, desc blob.Descriptor, scanErr error) error {
-		checked++
-		if scanErr != nil {
-			failed++
-			_, _ = fmt.Fprintf(os.Stderr, "FAIL %s: %v\n", blob.HashHex(hash), scanErr)
-		} else if err := blob.Verify(ctx, e.store, desc.Hash); err != nil {
-			failed++
-			_, _ = fmt.Fprintf(os.Stderr, "FAIL %s: %v\n", blob.HashHex(desc.Hash), err)
+
+	checked, failed, dbChecked, missing := 0, 0, 0, 0
+	if *checkDisk {
+		err = e.store.Scan(ctx, func(hash [32]byte, desc blob.Descriptor, scanErr error) error {
+			checked++
+			if scanErr != nil {
+				failed++
+				_, _ = fmt.Fprintf(os.Stderr, "FAIL %s: %v\n", blob.HashHex(hash), scanErr)
+			} else if err := blob.Verify(ctx, e.store, desc.Hash); err != nil {
+				failed++
+				_, _ = fmt.Fprintf(os.Stderr, "FAIL %s: %v\n", blob.HashHex(desc.Hash), err)
+			}
+			if *limit > 0 && checked >= *limit {
+				return errStop
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, errStop) {
+			return err
 		}
-		if *limit > 0 && checked >= *limit {
-			return errStop
-		}
-		return nil
-	})
-	if err != nil && !errors.Is(err, errStop) {
-		return err
 	}
-	fmt.Printf("verified=%d failed=%d\n", checked, failed)
-	if failed > 0 {
-		return fmt.Errorf("%d blob(s) failed verification", failed)
+
+	if *checkDB {
+		remaining := *limit
+		var after *[32]byte
+		for {
+			pageLimit := 1000
+			if remaining > 0 && remaining < pageLimit {
+				pageLimit = remaining
+			}
+			rows, err := e.repo.ListBlobsAfter(ctx, after, pageLimit)
+			if err != nil {
+				return err
+			}
+			for i := range rows {
+				b := rows[i]
+				dbChecked++
+				desc, statErr := e.store.Stat(ctx, b.Hash)
+				switch {
+				case blob.IsNotFound(statErr):
+					missing++
+					_, _ = fmt.Fprintf(os.Stderr, "MISSING %s (metadata size=%d)\n", blob.HashHex(b.Hash), b.Size)
+				case statErr != nil:
+					failed++
+					_, _ = fmt.Fprintf(os.Stderr, "FAIL %s: %v\n", blob.HashHex(b.Hash), statErr)
+				case desc.Size != b.Size:
+					failed++
+					_, _ = fmt.Fprintf(os.Stderr, "FAIL %s: metadata size=%d payload size=%d\n", blob.HashHex(b.Hash), b.Size, desc.Size)
+				}
+				if remaining > 0 {
+					remaining--
+					if remaining == 0 {
+						break
+					}
+				}
+			}
+			if len(rows) < pageLimit || (remaining == 0 && *limit > 0) || len(rows) == 0 {
+				break
+			}
+			last := rows[len(rows)-1].Hash
+			after = &last
+		}
+	}
+
+	fmt.Printf("verified=%d failed=%d db_checked=%d missing=%d\n", checked, failed, dbChecked, missing)
+	if failed > 0 || missing > 0 {
+		return fmt.Errorf("%d blob(s) failed verification, %d missing", failed, missing)
 	}
 	return nil
 }

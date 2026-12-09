@@ -67,7 +67,7 @@ storage.example.com {
 | 轮换 Key | `admin rotate-key -id <uuid> [-expires-in 720h]`（省略/`-1` 沿用旧到期策略） |
 | 容量统计 | `admin stats`（文件数、Blob 行、逻辑/物理字节） |
 | 垃圾回收 | `admin gc -dry-run` 预览；`admin gc -retention 1h -trash-retention 168h` 执行 |
-| 完整性校验 | `admin verify -limit 1000`（全量可省略 `-limit`，耗时与数据量成正比）；或开启 `STORAGE_VERIFY_INTERVAL` |
+| 完整性校验 | `admin verify -limit 1000`（默认磁盘哈希 + DB→磁盘存在性；可省略 `-limit` 全量）；或开启 `STORAGE_VERIFY_INTERVAL` |
 | 审计检索 | `admin audit -limit 50 -action file.delete -key <uuid>`（输出含 request_id/来源 IP） |
 | 审计导出 | `admin audit -since 24h -format csv > audit.csv`（也可按 `-file`/`-hash`/`-until` 过滤） |
 | 清理临时文件 | `admin clean-tmp -age 24h` |

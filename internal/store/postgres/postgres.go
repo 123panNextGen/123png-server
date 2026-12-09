@@ -412,6 +412,46 @@ func (s *Store) GetBlob(ctx context.Context, hash [32]byte) (domain.Blob, error)
 	return b, nil
 }
 
+// ListBlobsAfter returns blob metadata rows ordered by hash, starting strictly
+// after the optional cursor. It is used for database-to-disk verification.
+func (s *Store) ListBlobsAfter(ctx context.Context, after *[32]byte, limit int) ([]domain.Blob, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 1000
+	}
+	var cursor []byte
+	if after != nil {
+		cursor = after[:]
+	}
+	rows, err := s.pool.Query(ctx, `SELECT hash, size_bytes, stored_bytes, codec, ref_count, created_at
+		FROM blobs WHERE ($1::bytea IS NULL OR hash > $1::bytea)
+		ORDER BY hash LIMIT $2`, cursor, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list blobs after: %w", err)
+	}
+	defer rows.Close()
+	out := make([]domain.Blob, 0, limit)
+	for rows.Next() {
+		var (
+			b     domain.Blob
+			raw   []byte
+			codec int16
+		)
+		if err := rows.Scan(&raw, &b.Size, &b.StoredSize, &codec, &b.RefCount, &b.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan blob row: %w", err)
+		}
+		if codec < 0 || codec > int16(blob.CodecZstd) {
+			return nil, fmt.Errorf("invalid blob codec %d", codec)
+		}
+		copy(b.Hash[:], raw)
+		b.Codec = blob.Codec(uint8(codec))
+		out = append(out, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list blobs after: %w", err)
+	}
+	return out, nil
+}
+
 // DeleteBlobRow removes an unreferenced blob metadata row.
 func (s *Store) DeleteBlobRow(ctx context.Context, hash [32]byte) (bool, error) {
 	tag, err := s.pool.Exec(ctx, `DELETE FROM blobs WHERE hash = $1 AND ref_count = 0`, hash[:])

@@ -98,7 +98,8 @@
 | 写入 | 明文大小、明文 SHA-256 与调用方声明一致 |
 | 打开/Stat | magic、codec、头部哈希 == 路径哈希、raw 大小一致 |
 | 下载 | 头部明文大小 == 数据库记录大小 |
-| 离线 | `blob.Verify`：解压后重算 SHA-256 与大小（`admin verify [-limit N]`） |
+| 离线（磁盘） | `blob.Verify`：解压后重算 SHA-256 与大小（`admin verify [-limit N]`） |
+| 离线（数据库） | `ListBlobsAfter` 遍历 Blob 行 → `Stat` 检查物理文件存在与大小（`admin verify -db`） |
 
 损坏处置：`admin verify` 报告失败的哈希；若有备份/副本可从备份恢复，`files` 记录的元数据仍可用于定位。当前无自动修复副本（TODO）。
 

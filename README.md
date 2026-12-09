@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)](go.mod)
 
-> 当前版本为 `v0.7`：完成**上传/压缩性能优化**（重复哈希消除、压缩预判、低内存 zstd、缓冲复用）；`v0.6` 引入 API Key 过期与原子轮换，`v0.5` 引入分片/断点续传上传，`v0.4` 引入多用户账户体系。剩余路线见 [TODO.md](TODO.md)。
+> 当前版本为 `v0.8`：新增 **`admin verify` 双向一致性检查**（磁盘哈希 + DB→物理文件存在性）；`v0.7` 完成上传/压缩性能优化，`v0.6` 引入 API Key 过期与原子轮换，`v0.5` 引入分片/断点续传上传，`v0.4` 引入多用户账户体系。剩余路线见 [TODO.md](TODO.md)。
 
 ## 特性
 
@@ -23,7 +23,7 @@
 - **配额**：按用户的文件数/字节数配额与全局存储上限（0 表示不限制），超限返回 `507`。
 - **安全默认**：API Key/会话令牌仅存 SHA-256（明文只出现一次），密码使用 bcrypt；API Key 支持过期与原子轮换，撤销/轮换立即失效；`crypto/rand`、常量时间比较、作用域、按用户令牌桶限流、文件名/媒体类型白名单/大小校验、结构化日志脱敏。
 - **可观测**：`/healthz`、`/readyz`、Prometheus `/metrics`（HTTP、上传/下载、GC、完整性校验），后台定期抽样校验 Blob。
-- **可运维**：内嵌迁移（含回收站/审计）、`admin` CLI（Key、GC、审计、统计、校验、临时文件）、优雅停机、可选直接 TLS。
+- **可运维**：内嵌迁移（含回收站/审计）、`admin` CLI（Key、GC、审计、统计、双向一致性校验、临时文件）、优雅停机、可选直接 TLS。
 - **工程化**：`make` 构建/测试/基准/lint；CI 覆盖 lint、`-race` 单测、真实 PostgreSQL 集成测试、端到端 smoke、`govulncheck`、镜像构建；tag 自动发布多平台二进制与 GHCR 镜像。
 
 ## 架构
