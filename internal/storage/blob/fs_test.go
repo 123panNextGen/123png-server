@@ -344,3 +344,60 @@ func BenchmarkPutOpen(b *testing.B) {
 		_ = rc.Close()
 	}
 }
+
+func TestCompressionSkipsIncompressible(t *testing.T) {
+	t.Parallel()
+	s, err := NewFS(Options{Dir: t.TempDir(), Compression: "zstd", ZstdLevel: 3, MinCompressSize: 128})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	random := make([]byte, 1<<20)
+	var x uint64 = 0x9e3779b97f4a7c15
+	for i := range random {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		random[i] = byte(x)
+	}
+	h := contentHash(random)
+	desc, created, err := s.Put(ctx, h, bytes.NewReader(random), int64(len(random)))
+	if err != nil || !created || desc.Codec != CodecRaw {
+		t.Fatalf("incompressible = %+v, %v, %v", desc, created, err)
+	}
+
+	text := bytes.Repeat([]byte("compressible text "), 1<<16)
+	th := contentHash(text)
+	desc, _, err = s.Put(ctx, th, bytes.NewReader(text), int64(len(text)))
+	if err != nil || desc.Codec != CodecZstd || desc.StoredSize >= desc.Size {
+		t.Fatalf("compressible = %+v, %v", desc, err)
+	}
+}
+
+func TestPutTrusted(t *testing.T) {
+	t.Parallel()
+	s, err := NewFS(Options{Dir: t.TempDir(), Compression: "none", ZstdLevel: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte("trusted"), 1000)
+	h := contentHash(data)
+	ctx := context.Background()
+	desc, created, err := s.PutTrusted(ctx, h, bytes.NewReader(data), int64(len(data)))
+	if err != nil || !created || desc.Size != int64(len(data)) {
+		t.Fatalf("PutTrusted = %+v, %v, %v", desc, created, err)
+	}
+	rc, _, err := s.Open(ctx, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if !bytes.Equal(got, data) {
+		t.Fatal("trusted content mismatch")
+	}
+	// Size is still validated even when hashing is skipped.
+	if _, _, err := s.PutTrusted(ctx, contentHash([]byte("other")), bytes.NewReader(data), int64(len(data))+1); err == nil {
+		t.Fatal("expected size mismatch")
+	}
+}

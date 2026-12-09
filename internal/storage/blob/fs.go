@@ -22,7 +22,7 @@ const (
 	headerSize   = 4 + 1 + 3 + 8 + sha256.Size // 48 bytes
 	maxCodecID   = CodecZstd
 	tmpDirName   = "tmp"
-	copyChunk    = 1 << 20
+	copyChunk    = 256 << 10
 	maxBlobBytes = 1 << 40 // 1 TiB sanity ceiling
 )
 
@@ -90,6 +90,7 @@ func NewFS(opts Options) (*FS, error) {
 		enc, err := zstd.NewWriter(io.Discard,
 			zstd.WithEncoderLevel(s.level),
 			zstd.WithEncoderConcurrency(1),
+			zstd.WithLowerEncoderMem(true),
 		)
 		if err != nil {
 			return nil
@@ -138,6 +139,17 @@ func (s *FS) pathFor(hash [32]byte) string {
 
 // Put implements Store.
 func (s *FS) Put(ctx context.Context, expected [32]byte, src io.ReadSeeker, size int64) (Descriptor, bool, error) {
+	return s.put(ctx, expected, src, size, true)
+}
+
+// PutTrusted stores src without re-hashing the payload. The caller must have
+// already hashed exactly these bytes (for example while streaming to a local
+// spool). Size is still validated. Put should be used for untrusted sources.
+func (s *FS) PutTrusted(ctx context.Context, expected [32]byte, src io.ReadSeeker, size int64) (Descriptor, bool, error) {
+	return s.put(ctx, expected, src, size, false)
+}
+
+func (s *FS) put(ctx context.Context, expected [32]byte, src io.ReadSeeker, size int64, verify bool) (Descriptor, bool, error) {
 	if size < 0 || size > maxBlobBytes {
 		return Descriptor{}, false, fmt.Errorf("%w: invalid size %d", ErrInvalid, size)
 	}
@@ -178,9 +190,23 @@ func (s *FS) Put(ctx context.Context, expected [32]byte, src io.ReadSeeker, size
 
 	codec := CodecRaw
 	storedPayload := size
+	compress := false
 	if s.compress && size >= s.minSize {
+		ok, err := s.shouldCompress(ctx, src, start, size)
+		if err != nil {
+			return Descriptor{}, false, err
+		}
+		if _, err := src.Seek(start, io.SeekStart); err != nil {
+			return Descriptor{}, false, fmt.Errorf("%w: rewind source: %w", ErrInvalid, err)
+		}
+		compress = ok
+	}
+	if compress {
 		payloadStart := int64(headerSize)
-		h := sha256.New()
+		var h hash.Hash
+		if verify {
+			h = sha256.New()
+		}
 		compressed, plain, err := s.compressInto(ctx, tmp, src, h)
 		if err != nil {
 			return Descriptor{}, false, err
@@ -188,10 +214,12 @@ func (s *FS) Put(ctx context.Context, expected [32]byte, src io.ReadSeeker, size
 		if plain != size {
 			return Descriptor{}, false, fmt.Errorf("%w: size mismatch: declared %d read %d", ErrCorrupt, size, plain)
 		}
-		var sum [32]byte
-		copy(sum[:], h.Sum(nil))
-		if sum != expected {
-			return Descriptor{}, false, fmt.Errorf("%w: digest mismatch", ErrCorrupt)
+		if verify {
+			var sum [32]byte
+			copy(sum[:], h.Sum(nil))
+			if sum != expected {
+				return Descriptor{}, false, fmt.Errorf("%w: digest mismatch", ErrCorrupt)
+			}
 		}
 		if compressed < size {
 			codec = CodecZstd
@@ -214,8 +242,12 @@ func (s *FS) Put(ctx context.Context, expected [32]byte, src io.ReadSeeker, size
 			storedPayload = size
 		}
 	} else {
-		h := sha256.New()
-		w := io.MultiWriter(tmp, h)
+		var w io.Writer = tmp
+		var h hash.Hash
+		if verify {
+			h = sha256.New()
+			w = io.MultiWriter(tmp, h)
+		}
 		n, err := copyCtxPool(ctx, w, src, &s.bufPool)
 		if err != nil {
 			return Descriptor{}, false, err
@@ -223,10 +255,12 @@ func (s *FS) Put(ctx context.Context, expected [32]byte, src io.ReadSeeker, size
 		if n != size {
 			return Descriptor{}, false, fmt.Errorf("%w: size mismatch: declared %d read %d", ErrCorrupt, size, n)
 		}
-		var sum [32]byte
-		copy(sum[:], h.Sum(nil))
-		if sum != expected {
-			return Descriptor{}, false, fmt.Errorf("%w: digest mismatch", ErrCorrupt)
+		if verify {
+			var sum [32]byte
+			copy(sum[:], h.Sum(nil))
+			if sum != expected {
+				return Descriptor{}, false, fmt.Errorf("%w: digest mismatch", ErrCorrupt)
+			}
 		}
 	}
 
@@ -266,6 +300,75 @@ func (s *FS) Put(ctx context.Context, expected [32]byte, src io.ReadSeeker, size
 	return desc, true, nil
 }
 
+// Compression pre-check tuning. Sampling avoids a full compression pass and
+// a rewrite for already-compressed payloads (images/video/archives).
+const (
+	compressSampleBytes     = 64 << 10
+	compressSampleThreshold = 256 << 10
+	compressSampleRatio     = 0.95
+)
+
+// shouldCompress samples a few regions and compresses them to estimate whether
+// the payload is worth compressing. The caller must rewind src afterwards.
+func (s *FS) shouldCompress(ctx context.Context, src io.ReadSeeker, start, size int64) (bool, error) {
+	if size < compressSampleThreshold {
+		return true, nil
+	}
+	sample := int64(compressSampleBytes)
+	if sample > size {
+		sample = size
+	}
+	positions := []int64{start}
+	for _, p := range []int64{start + (size-sample)/2, start + size - sample} {
+		if p > positions[len(positions)-1] {
+			positions = append(positions, p)
+		}
+	}
+	enc, _ := s.encPool.Get().(*zstd.Encoder)
+	if enc == nil {
+		return true, nil
+	}
+	defer s.encPool.Put(enc)
+	var compressed, total int64
+	bp, _ := s.bufPool.Get().(*[]byte)
+	if bp == nil {
+		b := make([]byte, copyChunk)
+		bp = &b
+	}
+	defer s.bufPool.Put(bp)
+	buf := *bp
+	if len(buf) > 32<<10 {
+		buf = buf[:32<<10]
+	}
+	for _, pos := range positions {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if _, err := src.Seek(pos, io.SeekStart); err != nil {
+			return false, fmt.Errorf("%w: seek sample: %w", ErrInvalid, err)
+		}
+		cw := &countingWriter{w: io.Discard}
+		enc.Reset(cw)
+		n, err := io.CopyBuffer(enc, io.LimitReader(src, sample), buf)
+		closeErr := enc.Close()
+		if err != nil {
+			return false, fmt.Errorf("compress sample: %w", err)
+		}
+		if closeErr != nil {
+			return false, fmt.Errorf("compress sample close: %w", closeErr)
+		}
+		if n == 0 {
+			continue
+		}
+		compressed += cw.n
+		total += n
+	}
+	if total == 0 {
+		return true, nil
+	}
+	return float64(compressed)/float64(total) < compressSampleRatio, nil
+}
+
 func truncateAndSeek(f *os.File, off int64) error {
 	if err := f.Truncate(off); err != nil {
 		return fmt.Errorf("truncate blob: %w", err)
@@ -284,7 +387,11 @@ func (s *FS) compressInto(ctx context.Context, dst io.Writer, src io.Reader, h h
 	defer s.encPool.Put(enc)
 	cw := &countingWriter{w: dst}
 	enc.Reset(cw)
-	pc := &countingWriter{w: h}
+	hw := io.Discard
+	if h != nil {
+		hw = h
+	}
+	pc := &countingWriter{w: hw}
 	tee := io.TeeReader(src, pc)
 	if _, err := copyCtxPool(ctx, enc, tee, &s.bufPool); err != nil {
 		return 0, pc.n, err

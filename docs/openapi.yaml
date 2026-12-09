@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 123png-server API
-  version: 0.6.0
+  version: 0.7.0
   description: |
     新一代云端存储服务端 API。
 

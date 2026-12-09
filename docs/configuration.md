@@ -95,7 +95,8 @@
 - **完整性**：生产建议开启 `STORAGE_VERIFY_INTERVAL=24h` 与 `STORAGE_VERIFY_LIMIT`，并对 `storage_blob_verifications_total{result="failed"}` 告警。
 - **回收站**：按业务合规要求设置 `STORAGE_TRASH_RETENTION`；注意回收站会继续占用磁盘。
 - **稳定性**：保持 `STORAGE_FSYNC=true`；GC 保护窗口 ≥ 最大上传耗时（含慢客户端），否则可能与上传竞态。
-- **内存**：每请求使用固定缓冲区（上传 128KiB、下载 32KiB）+ zstd 窗口；并发上传数直接影响内存，建议在网关层限制并发。
+- **内存**：每请求使用固定缓冲区（上传 64KiB、Blob 读写 256KiB、下载 32KiB）+ zstd 编码器（低内存模式）；并发上传数直接影响内存，建议在网关层限制并发。
+- **压缩取舍**：`STORAGE_ZSTD_LEVEL=1` 更快但压缩率略低；`6` 在本项目文本/JSON 样本上约省 5–8% 空间，但 CPU 约增加 35%。默认 `3` 平衡延迟与存储。已压缩媒体会通过采样预判跳过压缩。
 
 ## 示例：最小化生产配置
 

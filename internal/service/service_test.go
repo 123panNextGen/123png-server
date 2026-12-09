@@ -542,7 +542,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	return newTestEnvWith(t, Options{})
 }
 
-func newTestEnvWith(t *testing.T, overrides Options) *testEnv {
+func newTestEnvWith(t testing.TB, overrides Options) *testEnv {
 	t.Helper()
 	dir := t.TempDir()
 	fs, err := blob.NewFS(blob.Options{

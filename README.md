@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)](go.mod)
 
-> 当前版本为 `v0.6`：新增 **API Key 过期与原子轮换**；`v0.5` 引入分片/断点续传上传；`v0.4` 引入多用户账户体系。剩余路线见 [TODO.md](TODO.md)。
+> 当前版本为 `v0.7`：完成**上传/压缩性能优化**（重复哈希消除、压缩预判、低内存 zstd、缓冲复用）；`v0.6` 引入 API Key 过期与原子轮换，`v0.5` 引入分片/断点续传上传，`v0.4` 引入多用户账户体系。剩余路线见 [TODO.md](TODO.md)。
 
 ## 特性
 
@@ -15,7 +15,7 @@
 - **分片/断点续传**：`POST /api/v1/uploads` 创建会话，分片可乱序/重传，`GET` 查询已收分片后续传，`POST .../complete` 流式校验哈希并组装；会话过期由 GC 清理。
 - **秒传**：`HEAD /api/v1/blobs/{hash}` 预检 + `POST /api/v1/files/instant` 直接创建文件记录。仅允许对**自己已拥有**的内容秒传，避免跨租户探测/窃取。
 - **签名分享**：为文件创建 `shr_` 令牌链接，支持过期时间与最大下载次数；令牌仅存 SHA-256，可随时撤销，公开下载无需 API Key，支持 `Range`/`ETag`。
-- **自适应压缩**：默认 zstd（级别可配），压缩无收益或小于阈值时自动回退为原文；每个 Blob 自带描述头。
+- **自适应压缩**：默认 zstd（级别可配），对不可压缩内容采样预判并跳过、压缩无收益时回退原文；编码器低内存复用，服务端流式哈希复用避免重复计算；每个 Blob 自带描述头。
 - **Range 下载**：支持单段 `Range`（含后缀范围）、`If-Range`、`206/416`，raw Blob 直接 seek，zstd Blob 流式跳过。
 - **可靠写入**：上传全程流式落盘、临时文件 + `fsync` + 原子 rename；读取校验头部，离线 `verify` 校验全量哈希；GC 回收崩溃残留与无引用数据（带保护窗口）。
 - **回收站**：软删除默认保留 `STORAGE_TRASH_RETENTION`（默认 7 天），可随时 `restore`，支持 `purge` 立即物理删除与批量删除；GC 到期自动清空。

@@ -12,6 +12,7 @@ import (
 	"mime"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -81,6 +82,12 @@ type Spooler interface {
 	NewSpool(ctx context.Context) (*os.File, error)
 }
 
+// trustedPutter is implemented by blob stores that can skip re-hashing a
+// source the service has already hashed (streamed to a local spool).
+type trustedPutter interface {
+	PutTrusted(ctx context.Context, hash [32]byte, src io.ReadSeeker, size int64) (blob.Descriptor, bool, error)
+}
+
 // PartStore stages multipart chunks on the blob filesystem.
 type PartStore interface {
 	PutPart(ctx context.Context, uploadID uuid.UUID, number int, src io.Reader, limit int64) (partstore.Part, error)
@@ -135,6 +142,7 @@ type Service struct {
 	uploadTTL  time.Duration
 	maxUploads int
 	maxUpload  int64
+	bufPool    sync.Pool
 	logger     *slog.Logger
 	metrics    *metrics.Registry
 	now        func() time.Time
@@ -223,6 +231,10 @@ func New(opts Options) (*Service, error) {
 	if s.maxUploads <= 0 {
 		s.maxUploads = 20
 	}
+	s.bufPool.New = func() any {
+		b := make([]byte, 64<<10)
+		return &b
+	}
 	if opts.Metrics != nil {
 		s.uploadNew = opts.Metrics.Counter("storage_uploads_total", "Completed file uploads.", map[string]string{"result": "new_blob"})
 		s.uploadDedup = opts.Metrics.Counter("storage_uploads_total", "Completed file uploads.", map[string]string{"result": "deduplicated"})
@@ -291,7 +303,7 @@ func (s *Service) Upload(ctx context.Context, req UploadRequest) (UploadResult, 
 	}()
 
 	hasher := sha256.New()
-	written, err := copyWithLimit(ctx, io.MultiWriter(spool, hasher), req.Body, s.maxUpload)
+	written, err := s.copyWithLimit(ctx, io.MultiWriter(spool, hasher), req.Body, s.maxUpload)
 	if err != nil {
 		if errors.Is(err, errLimitExceeded) {
 			return UploadResult{}, fmt.Errorf("%w: upload exceeds limit %d", domain.ErrTooLarge, s.maxUpload)
@@ -497,7 +509,15 @@ func (s *Service) ensureBlob(ctx context.Context, hash [32]byte, spool *os.File,
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		return blob.Descriptor{}, false, fmt.Errorf("rewind upload spool: %w", err)
 	}
-	desc, created, err := s.blobs.Put(ctx, hash, spool, size)
+	var (
+		desc    blob.Descriptor
+		created bool
+	)
+	if tp, ok := s.blobs.(trustedPutter); ok {
+		desc, created, err = tp.PutTrusted(ctx, hash, spool, size)
+	} else {
+		desc, created, err = s.blobs.Put(ctx, hash, spool, size)
+	}
 	if err != nil {
 		return blob.Descriptor{}, false, fmt.Errorf("store blob: %w", err)
 	}
@@ -961,7 +981,7 @@ func (s *Service) assembleParts(ctx context.Context, up domain.UploadSession, pa
 			return nil, [32]byte{}, fmt.Errorf("open part %d: %w", parts[i].Number, err)
 		}
 		partHash := sha256.New()
-		n, copyErr := copyWithLimit(ctx, io.MultiWriter(spool, total, partHash), r, parts[i].Size)
+		n, copyErr := s.copyWithLimit(ctx, io.MultiWriter(spool, total, partHash), r, parts[i].Size)
 		closeErr := r.Close()
 		if copyErr != nil {
 			if errors.Is(copyErr, errLimitExceeded) {
@@ -1610,8 +1630,14 @@ var (
 
 // copyWithLimit copies at most limit bytes and fails with errLimitExceeded when
 // the source is larger. It is context aware.
-func copyWithLimit(ctx context.Context, dst io.Writer, src io.Reader, limit int64) (int64, error) {
-	buf := make([]byte, 128*1024)
+func (s *Service) copyWithLimit(ctx context.Context, dst io.Writer, src io.Reader, limit int64) (int64, error) {
+	bp, _ := s.bufPool.Get().(*[]byte)
+	if bp == nil {
+		b := make([]byte, 64<<10)
+		bp = &b
+	}
+	defer s.bufPool.Put(bp)
+	buf := *bp
 	var total int64
 	for {
 		if err := ctx.Err(); err != nil {
