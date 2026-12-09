@@ -20,9 +20,210 @@ security:
 tags:
   - name: files
   - name: shares
+  - name: account
+  - name: admin
   - name: system
 
 paths:
+  /api/v1/auth/register:
+    post:
+      tags: [account]
+      summary: Register a user and start a session
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "201":
+          description: Registered and logged in
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Self-service registration is disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "429":
+          description: Too many registration attempts
+  /api/v1/auth/login:
+    post:
+      tags: [account]
+      summary: Log in with username or email
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: Invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Account disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Too many login attempts
+  /api/v1/auth/logout:
+    post:
+      tags: [account]
+      summary: Revoke the current login session
+      responses:
+        "204":
+          description: Logged out
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/me:
+    get:
+      tags: [account]
+      summary: Current user profile
+      responses:
+        "200":
+          description: User profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/me/api-keys:
+    get:
+      tags: [account]
+      summary: List the current user's API keys
+      responses:
+        "200":
+          description: API keys (tokens are never returned)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/APIKey"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      tags: [account]
+      summary: Create an API key for the current user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAPIKeyRequest"
+      responses:
+        "201":
+          description: API key created; the plaintext token is returned only here
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIKeyCreateResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /api/v1/me/api-keys/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    delete:
+      tags: [account]
+      summary: Revoke one of the current user's API keys
+      responses:
+        "204":
+          description: Revoked
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/admin/users:
+    get:
+      tags: [admin]
+      summary: List users (administrators only)
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Users
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/User"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /api/v1/admin/users/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    patch:
+      tags: [admin]
+      summary: Update a user's status or administrator role
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminUpdateUserRequest"
+      responses:
+        "200":
+          description: Updated user
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /healthz:
     get:
       tags: [system]
@@ -895,11 +1096,26 @@ components:
           format: int64
     Whoami:
       type: object
-      required: [key_id, name, scopes]
+      required: [user_id, username, is_admin, auth_method, scopes]
       properties:
+        user_id:
+          type: string
+          format: uuid
+        username:
+          type: string
+        is_admin:
+          type: boolean
+        auth_method:
+          type: string
+          enum: [api_key, session]
         key_id:
           type: string
           format: uuid
+          description: Present for API key authentication.
+        session_id:
+          type: string
+          format: uuid
+          description: Present for session authentication.
         name:
           type: string
         scopes:
@@ -917,6 +1133,138 @@ components:
           type: string
         commit:
           type: string
+    RegisterRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          pattern: "^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$"
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          format: password
+          minLength: 8
+          maxLength: 72
+    LoginRequest:
+      type: object
+      required: [login, password]
+      properties:
+        login:
+          type: string
+          description: Username or email address.
+        password:
+          type: string
+          format: password
+    Session:
+      type: object
+      required: [token, session_id, expires_at]
+      properties:
+        token:
+          type: string
+          description: Plaintext session token (`ses_...`).
+        session_id:
+          type: string
+          format: uuid
+        expires_at:
+          type: string
+          format: date-time
+    AuthResult:
+      type: object
+      required: [user, session]
+      properties:
+        user:
+          $ref: "#/components/schemas/User"
+        session:
+          $ref: "#/components/schemas/Session"
+    User:
+      type: object
+      required: [id, username, is_admin, status, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        username:
+          type: string
+        email:
+          type: string
+          format: email
+          nullable: true
+        is_admin:
+          type: boolean
+        status:
+          type: string
+          enum: [active, disabled]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        last_login_at:
+          type: string
+          format: date-time
+          nullable: true
+    CreateAPIKeyRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        scopes:
+          type: array
+          description: Defaults to read+write. The admin scope requires an administrator.
+          items:
+            type: string
+            enum: [read, write, admin]
+    APIKey:
+      type: object
+      required: [id, user_id, name, key_prefix, scopes, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        key_prefix:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+            enum: [read, write, admin]
+        created_at:
+          type: string
+          format: date-time
+        revoked_at:
+          type: string
+          format: date-time
+          nullable: true
+    APIKeyCreateResult:
+      type: object
+      required: [key, token]
+      properties:
+        key:
+          $ref: "#/components/schemas/APIKey"
+        token:
+          type: string
+          description: Plaintext API key (`pnk_...`). Only returned once.
+    AdminUpdateUserRequest:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [active, disabled]
+        is_admin:
+          type: boolean
     ErrorResponse:
       type: object
       required: [error]

@@ -255,7 +255,7 @@ func (s *Service) Upload(ctx context.Context, req UploadRequest) (UploadResult, 
 	var hash [32]byte
 	copy(hash[:], hasher.Sum(nil))
 
-	if err := s.checkQuota(ctx, req.Principal.KeyID, 1, written, hash); err != nil {
+	if err := s.checkQuota(ctx, req.Principal.UserID, 1, written, hash); err != nil {
 		return UploadResult{}, err
 	}
 
@@ -271,7 +271,7 @@ func (s *Service) Upload(ctx context.Context, req UploadRequest) (UploadResult, 
 
 	file := domain.File{
 		ID:          fileID,
-		OwnerID:     req.Principal.KeyID,
+		OwnerID:     req.Principal.UserID,
 		Name:        name,
 		ContentType: contentType,
 		Size:        written,
@@ -317,7 +317,7 @@ func (s *Service) registerFile(ctx context.Context, p auth.Principal, file domai
 		if getErr != nil {
 			return UploadResult{}, fmt.Errorf("resolve duplicate file: %w", getErr)
 		}
-		if existing.OwnerID != p.KeyID {
+		if existing.OwnerID != p.UserID {
 			return UploadResult{}, fmt.Errorf("%w: file id %s belongs to another owner", domain.ErrConflict, file.ID)
 		}
 		if existing.DeletedAt != nil {
@@ -355,7 +355,7 @@ func (s *Service) UploadExisting(ctx context.Context, req InstantUploadRequest) 
 	if err != nil {
 		return UploadResult{}, err
 	}
-	if _, err := s.repo.FindFileByHash(ctx, req.Principal.KeyID, req.Hash); err != nil {
+	if _, err := s.repo.FindFileByHash(ctx, req.Principal.UserID, req.Hash); err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
 			return UploadResult{}, fmt.Errorf("%w: no active file with this content hash", domain.ErrNotFound)
 		}
@@ -371,7 +371,7 @@ func (s *Service) UploadExisting(ctx context.Context, req InstantUploadRequest) 
 	if _, err := s.blobs.Stat(ctx, req.Hash); err != nil {
 		return UploadResult{}, fmt.Errorf("content payload unavailable: %w", err)
 	}
-	if err := s.checkQuota(ctx, req.Principal.KeyID, 1, meta.Size, req.Hash); err != nil {
+	if err := s.checkQuota(ctx, req.Principal.UserID, 1, meta.Size, req.Hash); err != nil {
 		return UploadResult{}, err
 	}
 	fileID := s.newID()
@@ -380,7 +380,7 @@ func (s *Service) UploadExisting(ctx context.Context, req InstantUploadRequest) 
 	}
 	file := domain.File{
 		ID:          fileID,
-		OwnerID:     req.Principal.KeyID,
+		OwnerID:     req.Principal.UserID,
 		Name:        name,
 		ContentType: contentType,
 		Size:        meta.Size,
@@ -403,7 +403,7 @@ func (s *Service) UploadExisting(ctx context.Context, req InstantUploadRequest) 
 // given hash. Administrators may probe the global blob store. When ok is true,
 // size is the plaintext size.
 func (s *Service) HasHash(ctx context.Context, p auth.Principal, hash [32]byte) (size int64, ok bool, err error) {
-	f, err := s.repo.FindFileByHash(ctx, p.KeyID, hash)
+	f, err := s.repo.FindFileByHash(ctx, p.UserID, hash)
 	if err == nil {
 		return f.Size, true, nil
 	}
@@ -560,14 +560,14 @@ func (s *Service) List(ctx context.Context, p auth.Principal, state domain.FileS
 	if !state.Valid() {
 		return nil, "", fmt.Errorf("%w: invalid state", domain.ErrInvalid)
 	}
-	return s.repo.ListFiles(ctx, p.KeyID, p.Has(auth.ScopeAdmin), state, limit, cursor)
+	return s.repo.ListFiles(ctx, p.UserID, p.Has(auth.ScopeAdmin), state, limit, cursor)
 }
 
 // Delete moves a file to the recycle bin, or permanently purges it when purge
 // is true. Purging the last reference removes the physical blob.
 func (s *Service) Delete(ctx context.Context, p auth.Principal, id uuid.UUID, purge bool) error {
 	if purge {
-		file, orphaned, err := s.repo.PurgeFile(ctx, id, p.KeyID, p.Has(auth.ScopeAdmin))
+		file, orphaned, err := s.repo.PurgeFile(ctx, id, p.UserID, p.Has(auth.ScopeAdmin))
 		if err != nil {
 			return err
 		}
@@ -583,7 +583,7 @@ func (s *Service) Delete(ctx context.Context, p auth.Principal, id uuid.UUID, pu
 		s.logger.InfoContext(ctx, "file purged", "file_id", file.ID, "owner_id", file.OwnerID, "hash", blob.HashHex(file.Hash))
 		return nil
 	}
-	file, err := s.repo.SoftDeleteFile(ctx, id, p.KeyID, p.Has(auth.ScopeAdmin), s.now())
+	file, err := s.repo.SoftDeleteFile(ctx, id, p.UserID, p.Has(auth.ScopeAdmin), s.now())
 	if err != nil {
 		return err
 	}
@@ -595,7 +595,7 @@ func (s *Service) Delete(ctx context.Context, p auth.Principal, id uuid.UUID, pu
 
 // Restore brings a soft-deleted file back from the recycle bin.
 func (s *Service) Restore(ctx context.Context, p auth.Principal, id uuid.UUID) (domain.File, error) {
-	file, err := s.repo.RestoreFile(ctx, id, p.KeyID, p.Has(auth.ScopeAdmin))
+	file, err := s.repo.RestoreFile(ctx, id, p.UserID, p.Has(auth.ScopeAdmin))
 	if err != nil {
 		return domain.File{}, err
 	}
@@ -690,7 +690,7 @@ func (s *Service) CreateShare(ctx context.Context, req CreateShareRequest) (Shar
 	share := domain.Share{
 		ID:           s.newID(),
 		FileID:       file.ID,
-		OwnerID:      req.Principal.KeyID,
+		OwnerID:      req.Principal.UserID,
 		TokenPrefix:  prefix,
 		TokenHash:    hash,
 		MaxDownloads: req.MaxDownloads,
@@ -718,12 +718,12 @@ func (s *Service) ListShares(ctx context.Context, p auth.Principal, fileID *uuid
 	if limit > 1000 {
 		limit = 1000
 	}
-	return s.repo.ListShares(ctx, p.KeyID, p.Has(auth.ScopeAdmin), fileID, limit)
+	return s.repo.ListShares(ctx, p.UserID, p.Has(auth.ScopeAdmin), fileID, limit)
 }
 
 // RevokeShare disables a share link immediately.
 func (s *Service) RevokeShare(ctx context.Context, p auth.Principal, id uuid.UUID) (domain.Share, error) {
-	share, err := s.repo.RevokeShare(ctx, id, p.KeyID, p.Has(auth.ScopeAdmin), s.now())
+	share, err := s.repo.RevokeShare(ctx, id, p.UserID, p.Has(auth.ScopeAdmin), s.now())
 	if err != nil {
 		return domain.Share{}, err
 	}
@@ -783,7 +783,7 @@ func (s *Service) DownloadShared(ctx context.Context, token string, consume bool
 		_ = body.Close()
 		return SharedDownload{}, fmt.Errorf("blob size mismatch for file %s", file.ID)
 	}
-	s.audit(ctx, auth.Principal{KeyID: share.OwnerID, Name: "share"}, domain.ActionShareDownload, "shared", &file)
+	s.audit(ctx, auth.Principal{UserID: share.OwnerID, Username: "share"}, domain.ActionShareDownload, "shared", &file)
 	return SharedDownload{Share: share, File: file, Body: body, Codec: desc.Codec}, nil
 }
 
@@ -1043,11 +1043,12 @@ func (s *Service) observe(c *metrics.Counter) {
 func (s *Service) audit(ctx context.Context, p auth.Principal, action, outcome string, f *domain.File) {
 	meta := reqmeta.From(ctx)
 	ev := domain.AuditEvent{
-		ActorKeyID: p.KeyID,
-		Action:     action,
-		Outcome:    outcome,
-		RequestID:  meta.RequestID,
-		RemoteAddr: meta.RemoteAddr,
+		ActorKeyID:  p.KeyID,
+		ActorUserID: p.UserID,
+		Action:      action,
+		Outcome:     outcome,
+		RequestID:   meta.RequestID,
+		RemoteAddr:  meta.RemoteAddr,
 	}
 	if f != nil {
 		ev.FileID = f.ID
@@ -1063,7 +1064,7 @@ func (s *Service) audit(ctx context.Context, p auth.Principal, action, outcome s
 }
 
 func checkAccess(p auth.Principal, f domain.File) error {
-	if p.Has(auth.ScopeAdmin) || f.OwnerID == p.KeyID {
+	if p.Has(auth.ScopeAdmin) || f.OwnerID == p.UserID {
 		return nil
 	}
 	return domain.ErrForbidden

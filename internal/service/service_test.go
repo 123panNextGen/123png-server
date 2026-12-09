@@ -429,7 +429,8 @@ func (e *testEnv) principal(scopes ...auth.Scope) auth.Principal {
 		m[auth.ScopeRead] = true
 		m[auth.ScopeWrite] = true
 	}
-	return auth.Principal{KeyID: uuid.New(), Name: "test", Scopes: m}
+	id := uuid.New()
+	return auth.Principal{UserID: id, KeyID: id, Name: "test", Scopes: m}
 }
 
 func (e *testEnv) upload(t *testing.T, p auth.Principal, name, content string) UploadResult {
@@ -1163,7 +1164,8 @@ func TestShareExpiry(t *testing.T) {
 }
 
 func otherPrincipal() auth.Principal {
-	return auth.Principal{KeyID: uuid.New(), Name: "other", Scopes: map[auth.Scope]bool{
+	id := uuid.New()
+	return auth.Principal{UserID: id, KeyID: id, Name: "other", Scopes: map[auth.Scope]bool{
 		auth.ScopeRead: true, auth.ScopeWrite: true,
 	}}
 }

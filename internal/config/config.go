@@ -99,10 +99,13 @@ const (
 
 // Auth holds authentication and rate limiting configuration.
 type Auth struct {
-	CacheTTL       time.Duration
-	NegativeTTL    time.Duration
-	RateLimitRPS   float64
-	RateLimitBurst int
+	CacheTTL            time.Duration
+	NegativeTTL         time.Duration
+	RateLimitRPS        float64
+	RateLimitBurst      int
+	SessionTTL          time.Duration
+	RegistrationEnabled bool
+	BcryptCost          int
 }
 
 // Log holds logging configuration.
@@ -173,10 +176,13 @@ func LoadFrom(lookup func(string) string) (Config, error) {
 	}
 
 	cfg.Auth = Auth{
-		CacheTTL:       l.duration("AUTH_CACHE_TTL", 30*time.Second),
-		NegativeTTL:    l.duration("AUTH_CACHE_NEGATIVE_TTL", 5*time.Second),
-		RateLimitRPS:   l.number("AUTH_RATE_LIMIT_RPS", 50),
-		RateLimitBurst: l.integer("AUTH_RATE_LIMIT_BURST", 100),
+		CacheTTL:            l.duration("AUTH_CACHE_TTL", 30*time.Second),
+		NegativeTTL:         l.duration("AUTH_CACHE_NEGATIVE_TTL", 5*time.Second),
+		RateLimitRPS:        l.number("AUTH_RATE_LIMIT_RPS", 50),
+		RateLimitBurst:      l.integer("AUTH_RATE_LIMIT_BURST", 100),
+		SessionTTL:          l.duration("AUTH_SESSION_TTL", 30*24*time.Hour),
+		RegistrationEnabled: l.boolean("AUTH_REGISTRATION_ENABLED", true),
+		BcryptCost:          l.integer("AUTH_BCRYPT_COST", 12),
 	}
 
 	if err := errors.Join(l.errs...); err != nil {
@@ -262,6 +268,12 @@ func (c Config) Validate() error {
 	}
 	if c.Auth.CacheTTL < 0 || c.Auth.NegativeTTL < 0 {
 		errs = append(errs, errors.New("AUTH_CACHE_* TTLs must not be negative"))
+	}
+	if c.Auth.SessionTTL <= 0 {
+		errs = append(errs, errors.New("AUTH_SESSION_TTL must be positive"))
+	}
+	if c.Auth.BcryptCost < 4 || c.Auth.BcryptCost > 16 {
+		errs = append(errs, errors.New("AUTH_BCRYPT_COST must be between 4 and 16"))
 	}
 	if c.DB.StatementTime < 0 {
 		errs = append(errs, errors.New("DB_STATEMENT_TIMEOUT must not be negative"))

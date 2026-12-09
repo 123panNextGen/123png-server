@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -45,7 +46,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	if _, err := db.Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `TRUNCATE files, blobs, api_keys, shares, audit_events RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE files, blobs, api_keys, shares, sessions, audit_events, users RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	return pool
@@ -53,19 +54,35 @@ func testPool(t *testing.T) *pgxpool.Pool {
 
 func createKey(t *testing.T, repo *Store) auth.Key {
 	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	// Legacy-style mapping: user id equals key id so existing tests can keep
+	// using owner.ID as the user id.
+	id := uuid.New()
+	user := domain.User{
+		ID:        id,
+		Username:  "test-" + strings.ReplaceAll(id.String(), "-", ""),
+		Status:    domain.UserActive,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := repo.CreateUser(ctx, user, ""); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
 	_, hash, prefix, err := auth.GenerateToken()
 	if err != nil {
 		t.Fatal(err)
 	}
 	key := auth.Key{
-		ID:        uuid.New(),
+		ID:        id,
+		UserID:    id,
 		Name:      "test-" + uuid.NewString()[:8],
 		Hash:      hash,
 		Prefix:    prefix,
 		Scopes:    []auth.Scope{auth.ScopeRead, auth.ScopeWrite},
-		CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
+		CreatedAt: now,
 	}
-	if err := repo.CreateAPIKey(context.Background(), key); err != nil {
+	if err := repo.CreateAPIKey(ctx, key); err != nil {
 		t.Fatalf("CreateAPIKey: %v", err)
 	}
 	return key
@@ -467,4 +484,129 @@ func TestGCLease(t *testing.T) {
 		t.Fatalf("lease after release = %v, %v", ok, err)
 	}
 	release2()
+}
+
+func TestUsersSessionsAndUserKeys(t *testing.T) {
+	pool := testPool(t)
+	repo := New(pool)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	email := "Alice@Example.com"
+	user := domain.User{
+		ID: uuid.New(), Username: "Alice", Email: &email,
+		Status: domain.UserActive, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := repo.CreateUser(ctx, user, "hash-1"); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	// Case-insensitive uniqueness.
+	if err := repo.CreateUser(ctx, domain.User{ID: uuid.New(), Username: "alice", Status: domain.UserActive, CreatedAt: now, UpdatedAt: now}, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("duplicate username = %v", err)
+	}
+	loaded, hash, err := repo.FindUserByLogin(ctx, "alice")
+	if err != nil || loaded.ID != user.ID || hash != "hash-1" {
+		t.Fatalf("FindUserByLogin(username) = %+v %q %v", loaded, hash, err)
+	}
+	if _, _, err := repo.FindUserByLogin(ctx, "alice@example.com"); err != nil {
+		t.Fatalf("FindUserByLogin(email): %v", err)
+	}
+	if _, _, err := repo.FindUserByLogin(ctx, "nobody"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if users, err := repo.ListUsers(ctx, 10); err != nil || len(users) != 1 {
+		t.Fatalf("ListUsers = %d, %v", len(users), err)
+	}
+
+	// Sessions resolve to the user.
+	token, tokenHash, prefix, err := auth.GenerateSessionToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := domain.Session{
+		ID: uuid.New(), UserID: user.ID, TokenHash: tokenHash, TokenPrefix: prefix,
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	if err := repo.CreateSession(ctx, session); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	gotSession, gotUser, err := repo.FindSessionByHash(ctx, auth.HashToken(token))
+	if err != nil || gotSession.ID != session.ID || gotUser.ID != user.ID || gotUser.Status != domain.UserActive {
+		t.Fatalf("FindSessionByHash = %+v %+v %v", gotSession, gotUser, err)
+	}
+	if ok, err := repo.RevokeSession(ctx, session.ID, now); err != nil || !ok {
+		t.Fatalf("RevokeSession = %v, %v", ok, err)
+	}
+	if ok, _ := repo.RevokeSession(ctx, session.ID, now); ok {
+		t.Fatal("double revoke should report no change")
+	}
+
+	// User-owned API keys and status propagation.
+	keyToken, keyHash, keyPrefix, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := auth.Key{
+		ID: uuid.New(), UserID: user.ID, Name: "cli", Hash: keyHash, Prefix: keyPrefix,
+		Scopes: []auth.Scope{auth.ScopeRead, auth.ScopeWrite}, CreatedAt: now,
+	}
+	if err := repo.CreateAPIKey(ctx, key); err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+	foundKey, err := repo.FindAPIKey(ctx, auth.HashToken(keyToken))
+	if err != nil || foundKey.UserID != user.ID || foundKey.Username != "Alice" || foundKey.UserStatus != domain.UserActive {
+		t.Fatalf("FindAPIKey = %+v, %v", foundKey, err)
+	}
+	keys, err := repo.ListAPIKeysByUser(ctx, user.ID)
+	if err != nil || len(keys) != 1 {
+		t.Fatalf("ListAPIKeysByUser = %d, %v", len(keys), err)
+	}
+	if ok, _, err := repo.RevokeAPIKeyForUser(ctx, key.ID, uuid.New()); err != nil || ok {
+		t.Fatalf("foreign key revoke = %v, %v", ok, err)
+	}
+	ok, revokedHash, err := repo.RevokeAPIKeyForUser(ctx, key.ID, user.ID)
+	if err != nil || !ok || revokedHash != key.Hash {
+		t.Fatalf("key revoke = %v %x, %v", ok, revokedHash, err)
+	}
+	if _, err := repo.FindAPIKey(ctx, auth.HashToken(keyToken)); !errors.Is(err, auth.ErrKeyRevoked) {
+		t.Fatalf("expected ErrKeyRevoked, got %v", err)
+	}
+
+	// Disabling a user revokes all sessions and is visible on keys.
+	_, tokenHash2, prefix2, _ := auth.GenerateSessionToken()
+	session2 := domain.Session{ID: uuid.New(), UserID: user.ID, TokenHash: tokenHash2, TokenPrefix: prefix2, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	if err := repo.CreateSession(ctx, session2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.UpdateUserStatus(ctx, user.ID, domain.UserDisabled, now); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := repo.RevokeUserSessions(ctx, user.ID, now); err != nil || n != 1 {
+		t.Fatalf("RevokeUserSessions = %d, %v", n, err)
+	}
+	adminKeyToken, adminHash, adminPrefix, _ := auth.GenerateToken()
+	adminKey := auth.Key{ID: uuid.New(), UserID: user.ID, Name: "cli2", Hash: adminHash, Prefix: adminPrefix, Scopes: []auth.Scope{auth.ScopeRead}, CreatedAt: now}
+	if err := repo.CreateAPIKey(ctx, adminKey); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := repo.FindAPIKey(ctx, auth.HashToken(adminKeyToken)); err != nil || k.UserStatus != domain.UserDisabled {
+		t.Fatalf("disabled user key = %+v, %v", k, err)
+	}
+
+	if _, err := repo.UpdateUserAdmin(ctx, user.ID, true, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetUserPassword(ctx, user.ID, "hash-2", now); err != nil {
+		t.Fatal(err)
+	}
+	_, hash, _ = repo.FindUserByLogin(ctx, "alice")
+	if hash != "hash-2" {
+		t.Fatalf("password hash = %q", hash)
+	}
+	if err := repo.UpdateLastLogin(ctx, user.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := repo.GetUser(ctx, user.ID); u.IsAdmin != true || u.LastLoginAt == nil {
+		t.Fatalf("updated user = %+v", u)
+	}
 }

@@ -39,6 +39,38 @@ echo "==> authentication is enforced"
 code="$(status_code "$BASE_URL/api/v1/files")"
 [ "$code" = "401" ] || fail "expected 401 without token, got $code"
 
+echo "==> user registration and session"
+username="smoke$(date +%s)$$"
+register_body="{\"username\":\"$username\",\"email\":\"$username@example.com\",\"password\":\"smoke-password-123\"}"
+code="$(curl -sS -o "$workdir/register.json" -w '%{http_code}' \
+  -X POST "$BASE_URL/api/v1/auth/register" -H "Content-Type: application/json" \
+  -d "$register_body")"
+[ "$code" = "201" ] || fail "registration returned $code: $(cat "$workdir/register.json")"
+session_token="$(json_field token < "$workdir/register.json")"
+[ -n "$session_token" ] || fail "registration response has no session token"
+code="$(curl -sS -o "$workdir/me.json" -w '%{http_code}' \
+  -H "Authorization: Bearer $session_token" "$BASE_URL/api/v1/me")"
+[ "$code" = "200" ] || fail "session /me returned $code"
+grep -q "\"username\":\"$username\"" "$workdir/me.json" || fail "unexpected /me profile"
+code="$(status_code -X POST -H "Authorization: Bearer $session_token" "$BASE_URL/api/v1/auth/logout")"
+[ "$code" = "204" ] || fail "logout returned $code"
+code="$(status_code -H "Authorization: Bearer $session_token" "$BASE_URL/api/v1/me")"
+[ "$code" = "401" ] || fail "session still valid after logout ($code)"
+
+echo "==> self-service API key"
+code="$(curl -sS -o "$workdir/key.json" -w '%{http_code}' \
+  -X POST "$BASE_URL/api/v1/me/api-keys" -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"name":"smoke-tmp","scopes":["read"]}')"
+[ "$code" = "201" ] || fail "create API key returned $code: $(cat "$workdir/key.json")"
+temp_key="$(json_field token < "$workdir/key.json")"
+temp_key_id="$(json_field id < "$workdir/key.json")"
+code="$(status_code -H "Authorization: Bearer $temp_key" "$BASE_URL/api/v1/me")"
+[ "$code" = "200" ] || fail "new API key /me returned $code"
+code="$(status_code -X DELETE -H "$AUTH" "$BASE_URL/api/v1/me/api-keys/$temp_key_id")"
+[ "$code" = "204" ] || fail "revoke API key returned $code"
+code="$(status_code -H "Authorization: Bearer $temp_key" "$BASE_URL/api/v1/me")"
+[ "$code" = "401" ] || fail "revoked API key still valid ($code)"
+
 echo "==> prepare payload"
 head -c 262144 /dev/urandom > "$workdir/payload.bin"
 sha_before="$(sha256sum "$workdir/payload.bin" | cut -d' ' -f1)"

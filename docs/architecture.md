@@ -18,8 +18,9 @@
 ## 分层与依赖方向
 
 ```
-cmd/*            → 装配（config, logger, db, store, service, api）
-internal/api     → internal/service（接口定义在 consumer）、domain、auth、httpserver
+cmd/*            → 装配（config, logger, db, store, service, account, api）
+internal/api     → internal/service、internal/account（接口定义在 consumer）、domain、auth、httpserver
+internal/account → domain、auth、bcrypt、reqmeta
 internal/service → domain、blob、auth.Principal
 internal/store/postgres → domain、auth（实现 auth.Store）
 internal/storage/blob   → 仅标准库 + zstd
@@ -35,11 +36,11 @@ internal/domain  → 仅 uuid + blob.Codec
 ### 上传 `POST /api/v1/files`
 
 1. 中间件：request id → 访问日志 → 指标 → panic 恢复 → 路由。
-2. 鉴权：解析 Bearer/X-API-Key → 形状校验 → `auth.CachedStore` 查 DB（负缓存）→ 作用域校验 → 令牌桶限流。
+2. 鉴权：解析 Bearer/X-API-Key → `auth.Resolver` 区分 `pnk_`/`ses_` → API Key 走 `CachedStore`（负缓存），会话查 `sessions` 并校验过期/撤销/用户状态 → 作用域校验 → 按用户令牌桶限流。
 3. Handler：读取 `X-File-Name`/`?name`、可选 `X-File-Id`；`Content-Length` 超限提前 413；`http.MaxBytesReader` 兜底。
 4. Service：
    - 文件名与媒体类型校验（拒绝路径分隔符、控制字符、超长；可配置 MIME 白名单）。
-   - 配额检查（按 Key 文件数/字节、全局存储上限）。
+   - 配额检查（按用户文件数/字节、全局存储上限）。
    - 流式写入同文件系统的临时文件，同时计算 SHA-256，超限即中止。
    - 查询 Blob 元数据：存在则跳过写入（并 `Stat` 校验物理文件，缺失则自愈重写）。
    - 不存在则 `blob.Put`：压缩（或不压缩）→ 写头 → fsync → 原子 rename。
@@ -95,20 +96,32 @@ internal/domain  → 仅 uuid + blob.Codec
 - **审计裁剪**：删除早于 `AUDIT_RETENTION` 的事件（`0` 关闭）。
 - 保护窗口（`STORAGE_GC_RETENTION`）避免与“已写入文件、尚未提交元数据”的并发上传竞争；必须大于一次上传的最大耗时。
 
+### 账户与登录
+
+- 注册：校验用户名/邮箱/密码 → bcrypt 哈希 → 插入 `users`（用户名/邮箱唯一，大小写不敏感）→ 创建 `ses_` 会话并返回令牌（仅存 SHA-256）。
+- 登录：按用户名或邮箱查用户 → bcrypt 校验（未知用户也执行一次假哈希比较，降低时序泄露）→ 校验状态 → 创建会话 → 记录 `last_login_at`。
+- 会话校验：`FindSessionByHash` 联表用户；解析器检查 `expires_at`/`revoked_at` 与用户状态；管理员用户会话自动获得 `admin` 作用域。
+- 禁用用户：撤销全部会话 + 清空 API Key 鉴权缓存；API Key 认证也会联表检查用户状态。
+- 登录时顺带清理该用户已过期/已撤销的会话，避免表无限增长。
+- API Key 属于用户（`api_keys.user_id`）；文件/分享/配额均按 `users.id` 隔离，同一用户的多个 Key/会话共享文件。
+
 ## 数据模型
 
 ```
-api_keys(id PK, name, key_hash UNIQUE, key_prefix, scopes text[], created_at, revoked_at)
+users(id PK, username, email, password_hash, is_admin, status, created_at, updated_at, last_login_at)
+sessions(id PK, user_id FK→users, token_hash UNIQUE, token_prefix, created_at, expires_at, last_seen_at, revoked_at)
+api_keys(id PK, user_id FK→users, name, key_hash UNIQUE, key_prefix, scopes text[], created_at, revoked_at)
 blobs(hash PK bytea(32), size_bytes, stored_bytes, codec smallint, ref_count, created_at)
-files(id PK, owner_id FK→api_keys, blob_hash FK→blobs, name, content_type, size_bytes, created_at, deleted_at)
-shares(id PK, file_id FK→files, owner_id FK→api_keys, token_hash UNIQUE, token_prefix, expires_at, max_downloads, download_count, created_at, revoked_at)
+files(id PK, owner_id FK→users, blob_hash FK→blobs, name, content_type, size_bytes, created_at, deleted_at)
+shares(id PK, file_id FK→files, owner_id FK→users, token_hash UNIQUE, token_prefix, expires_at, max_downloads, download_count, created_at, revoked_at)
 audit_events(id PK, created_at, actor_key_id, action, outcome, file_id, blob_hash, size_bytes, request_id, remote_addr, details)
 ```
 
+- `files.owner_id`、`shares.owner_id` 外键指向 `users`（迁移 0004）。历史数据通过“为每个旧 API Key 创建一个 id 相同的 legacy 用户”保持可访问。
 - `blobs.hash` 是明文 SHA-256；`files` 与 `blobs` 是 N:1。
 - `ref_count` 与 `files` 行在同一事务内变更，保证一致性；数据库约束（`ref_count >= 0`）兜底。
 - `files` 的活跃/回收站部分索引支撑分页与回收站扫描；`blobs (created_at) WHERE ref_count = 0` 支撑 GC 扫描；`audit_events` 按时间/actor/action 建索引。
-- 软删除 Key：`revoked_at` 非空即拒绝认证；文件仍保留（所有者 Key 行因 FK `ON DELETE RESTRICT` 不可物理删除）。
+- 软删除 Key：`revoked_at` 非空即拒绝认证；文件归属于用户，不随 Key 删除而丢失。
 
 ## 一致性与故障语义
 
@@ -143,9 +156,10 @@ audit_events(id PK, created_at, actor_key_id, action, outcome, file_id, blob_has
 
 ## 安全设计
 
-- **认证**：256-bit 随机 token（`pnk_` 前缀），服务端仅保存 SHA-256；查询按哈希索引，命中后再常量时间比较。
-- **授权**：作用域 `read`/`write`/`admin`，`admin` 隐含全部；资源级校验（owner）在服务端完成，默认拒绝。
+- **认证**：API Key（`pnk_`）与登录会话（`ses_`）均为 256-bit 随机 token，服务端仅保存 SHA-256；查询按哈希索引，命中后再常量时间比较。密码使用 bcrypt（成本可配），未知用户也执行假哈希比较以减少时序差异。
+- **注册策略**：默认开放自注册（`AUTH_REGISTRATION_ENABLED`），可通过 CLI 预创建账户并关闭注册；管理员角色只能由 CLI/现有管理员授予。
+- **授权**：作用域 `read`/`write`/`admin`，`admin` 隐含全部；资源级校验按 `user_id` 在服务端完成，默认拒绝；会话/API Key 失效后立即拒绝（API Key 缓存可被撤销/禁用操作主动清空）。
 - **输入**：所有外部输入（文件名、媒体类型、UUID、limit/cursor、hash、JSON、请求体大小）均校验；路径完全由哈希派生，不接受用户路径。可选的 MIME 白名单在服务端强制。
-- **去重探测**：全局去重仍会通过正常上传的 `deduplicated` 字段暴露“内容是否存在”；秒传/预检则严格限制为已拥有该内容的 Key（`admin` 可全局探测）。多租户需租户内去重或客户端加密（见 TODO）。
+- **去重探测**：全局去重仍会通过正常上传的 `deduplicated` 字段暴露“内容是否存在”；秒传/预检则严格限制为已拥有该内容的用户（`admin` 可全局探测）。多租户需租户内去重或客户端加密（见 TODO）。
 - **资源耗尽**：上传大小上限、请求头大小上限、读头超时、令牌桶限流、数据库语句超时、`io.ReadAll` 仅用于测试。
 - **信息泄露**：错误响应不包含内部细节；日志不打印 token/内容；`/metrics` 无敏感信息（但建议内网暴露）。

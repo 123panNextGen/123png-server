@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/123panNextGen/123png-server/internal/account"
 	"github.com/123panNextGen/123png-server/internal/domain"
 	"github.com/123panNextGen/123png-server/internal/httpserver"
 	"github.com/123panNextGen/123png-server/internal/storage/blob"
@@ -127,8 +128,10 @@ func classify(err error) (status int, code, msg string) {
 	switch {
 	case errors.Is(err, domain.ErrNotFound):
 		return http.StatusNotFound, "not_found", "file not found"
+	case errors.Is(err, account.ErrInvalidCredentials):
+		return http.StatusUnauthorized, "invalid_credentials", "invalid username or password"
 	case errors.Is(err, domain.ErrForbidden):
-		return http.StatusForbidden, "forbidden", "access to this file is denied"
+		return http.StatusForbidden, "forbidden", "access denied"
 	case errors.Is(err, domain.ErrInvalid):
 		return http.StatusBadRequest, "invalid_request", err.Error()
 	case errors.Is(err, domain.ErrTooLarge), errors.As(err, &maxBytes):

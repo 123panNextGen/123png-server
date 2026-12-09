@@ -34,6 +34,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Auth.CacheTTL != 30*time.Second || cfg.Auth.RateLimitRPS != 50 {
 		t.Errorf("auth = %+v", cfg.Auth)
 	}
+	if cfg.Auth.SessionTTL != 30*24*time.Hour || !cfg.Auth.RegistrationEnabled || cfg.Auth.BcryptCost != 12 {
+		t.Errorf("account auth = %+v", cfg.Auth)
+	}
 	if cfg.Log.Level != slog.LevelInfo || cfg.Log.Format != "json" {
 		t.Errorf("log = %+v", cfg.Log)
 	}
@@ -42,21 +45,24 @@ func TestLoadDefaults(t *testing.T) {
 func TestLoadOverrides(t *testing.T) {
 	t.Parallel()
 	cfg, err := LoadFrom(lookupFrom(map[string]string{
-		"DATABASE_URL":          "postgres://db/app",
-		"STORAGE_DIR":           "/data/blobs",
-		"HTTP_ADDR":             "127.0.0.1:9090",
-		"MAX_UPLOAD_BYTES":      "1024",
-		"DB_MAX_CONNS":          "5",
-		"DB_MIN_CONNS":          "1",
-		"STORAGE_COMPRESSION":   "none",
-		"STORAGE_FSYNC":         "false",
-		"STORAGE_GC_INTERVAL":   "10m",
-		"LOG_LEVEL":             "debug",
-		"LOG_FORMAT":            "text",
-		"AUTH_CACHE_TTL":        "0s",
-		"AUTH_RATE_LIMIT_RPS":   "0",
-		"AUTH_RATE_LIMIT_BURST": "0",
-		"METRICS_ENABLED":       "false",
+		"DATABASE_URL":              "postgres://db/app",
+		"STORAGE_DIR":               "/data/blobs",
+		"HTTP_ADDR":                 "127.0.0.1:9090",
+		"MAX_UPLOAD_BYTES":          "1024",
+		"DB_MAX_CONNS":              "5",
+		"DB_MIN_CONNS":              "1",
+		"STORAGE_COMPRESSION":       "none",
+		"STORAGE_FSYNC":             "false",
+		"STORAGE_GC_INTERVAL":       "10m",
+		"LOG_LEVEL":                 "debug",
+		"LOG_FORMAT":                "text",
+		"AUTH_CACHE_TTL":            "0s",
+		"AUTH_RATE_LIMIT_RPS":       "0",
+		"AUTH_RATE_LIMIT_BURST":     "0",
+		"METRICS_ENABLED":           "false",
+		"AUTH_SESSION_TTL":          "2h",
+		"AUTH_REGISTRATION_ENABLED": "false",
+		"AUTH_BCRYPT_COST":          "4",
 	}))
 	if err != nil {
 		t.Fatalf("LoadFrom: %v", err)
@@ -72,6 +78,9 @@ func TestLoadOverrides(t *testing.T) {
 	}
 	if cfg.Log.Level != slog.LevelDebug || cfg.Log.Format != "text" {
 		t.Errorf("log = %+v", cfg.Log)
+	}
+	if cfg.Auth.SessionTTL != 2*time.Hour || cfg.Auth.RegistrationEnabled || cfg.Auth.BcryptCost != 4 {
+		t.Errorf("account auth = %+v", cfg.Auth)
 	}
 }
 
@@ -101,6 +110,8 @@ func TestValidateRejectsInvalid(t *testing.T) {
 		{"min conns > max", func(c *Config) { c.DB.MinConns = c.DB.MaxConns + 1 }},
 		{"negative rate", func(c *Config) { c.Auth.RateLimitRPS = -1 }},
 		{"burst without rate", func(c *Config) { c.Auth.RateLimitBurst = 0 }},
+		{"zero session ttl", func(c *Config) { c.Auth.SessionTTL = 0 }},
+		{"bad bcrypt cost", func(c *Config) { c.Auth.BcryptCost = 3 }},
 		{"negative gc", func(c *Config) { c.Storage.GCInterval = -time.Second }},
 	}
 	for _, tc := range tests {

@@ -36,12 +36,18 @@ storage.example.com {
 # 1. 初始化数据库（也可在启动时自动执行）
 ./admin migrate
 
-# 2. 创建 Key（token 只显示一次，立即存入密钥管理系统）
-./admin create-key -name prod-app -scopes read,write
+# 2. 创建管理员账户（可登录控制台/API）
+./admin create-user -username admin -password 'change-me-please' -admin
 
-# 3. 启动
+# 3. 为服务/CI 创建 API Key（token 只显示一次）
+./admin create-key -name prod-app -scopes read,write -user admin
+
+# 4. 启动
 ./123png-server
 ```
+
+- 注册默认开放；私部署建议在配置中设置 `AUTH_REGISTRATION_ENABLED=false`，改用 `admin create-user` 开账户。
+- 旧版本升级到 0004 迁移时会为每个历史 API Key 创建一个同 id 的 `legacy-<hex>` 用户，历史文件/分享仍归属并可访问；建议逐步创建正式用户并迁移/重建 Key。
 
 容器镜像入口为 `docker-entrypoint.sh`，默认执行 `123png-server`；执行 CLI：`docker compose exec server admin list-keys`。
 
@@ -51,7 +57,12 @@ storage.example.com {
 | --- | --- |
 | 查看迁移状态 | `admin migrate`（输出 up to date 或已应用列表） |
 | 创建 Key | `admin create-key -name <name> -scopes read,write` |
-| 列出 Key | `admin list-keys`（仅显示 prefix，不含明文） |
+| 列出 Key | `admin list-keys`（显示所属用户与 prefix，不含明文） |
+| 创建用户 | `admin create-user -username alice -email a@example.com -password '…' [ -admin ]` |
+| 列出用户 | `admin list-users` |
+| 重置密码 | `admin reset-password -user alice -password '…'`（撤销该用户全部会话） |
+| 禁用/启用用户 | `admin set-user-status -user alice -status disabled|active` |
+| 授予/撤销管理员 | `admin set-admin -user alice -admin=false` |
 | 吊销 Key | `admin revoke-key -id <uuid>` |
 | 容量统计 | `admin stats`（文件数、Blob 行、逻辑/物理字节） |
 | 垃圾回收 | `admin gc -dry-run` 预览；`admin gc -retention 1h -trash-retention 168h` 执行 |
@@ -106,6 +117,15 @@ GC 使用数据库 advisory lock 做跨实例互斥：同一时刻只有一个 G
 - 配额按活跃文件计算，删除到回收站即释放；但物理空间要等 purge/GC 才回收。
 - 全局配额在新 Blob 写入时按明文大小保守估算；去重写入不受全局上限影响。
 
+### 账户与注册
+
+- 注册接口：`POST /api/v1/auth/register`，默认开放；关闭后返回 `403`。
+- 密码策略：8–72 字节，bcrypt 成本由 `AUTH_BCRYPT_COST` 控制。
+- 会话 TTL `AUTH_SESSION_TTL`（默认 30 天）；登出/禁用用户/重置密码会撤销会话。
+- 禁用用户或撤销 API Key 会主动清空当前进程的鉴权缓存；通过 CLI 在其他进程操作时，服务端缓存最多 `AUTH_CACHE_TTL` 后生效。
+- 邮箱验证、找回密码邮件、2FA、会话列表尚未实现（见 TODO）；遗忘密码由管理员 `reset-password` 处理。
+- 审计事件 `user.register`/`user.login`/`user.logout`/`user.status`/`key.create`/`key.revoke` 可在 `admin audit -action ...` 中查看。
+
 ### Key 轮换
 
 1. `admin create-key` 创建新 Key；
@@ -141,7 +161,7 @@ DATABASE_URL=... STORAGE_DIR=/data/blobs BACKUP_DIR=/backups ./scripts/backup.sh
 DATABASE_URL=... STORAGE_DIR=/data/blobs ./scripts/restore.sh /backups/<ts> --force
 ```
 
-- 备份对象：PostgreSQL + `STORAGE_DIR`。**必须保证一致性顺序**。
+- 备份对象：PostgreSQL（含 `users`/`sessions`/`api_keys`/`audit_events`）+ `STORAGE_DIR`。**必须保证一致性顺序**。
 - 流程：
   1. 暂停 GC（或确保窗口大于备份时长）或使用卷快照；
   2. 数据库 `pg_dump`/快照；
@@ -169,7 +189,9 @@ DATABASE_URL=... STORAGE_DIR=/data/blobs ./scripts/restore.sh /backups/<ts> --fo
 - `400`：文件名包含 `/`、`\`、控制字符或超长；`X-File-Id` 非 UUID；声明长度与实际不符。
 - `409`：`X-File-Id` 重试但内容不同（客户端 bug 或重放）。
 - `500`：查看日志中的 `store blob`/`register file` 错误；检查磁盘空间与 inode。
-- `507`：配额超限；检查 `admin stats`、Key 用量或全局存储上限。
+- `507`：配额超限；检查 `admin stats`、用户用量或全局存储上限。
+- 登录 `401 invalid_credentials`：用户名/邮箱或密码错误（不会区分用户是否存在）。
+- 登录/接口 `403`：账户被禁用、注册已关闭或凭证缺少所需作用域；用 `admin list-users` / `admin set-user-status` 检查。
 - `416`：Range 超出文件大小；检查 `Content-Range` 返回的总大小。
 
 ### 下载 500 / 内容缺失

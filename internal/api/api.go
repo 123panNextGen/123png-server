@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/123panNextGen/123png-server/internal/account"
 	"github.com/123panNextGen/123png-server/internal/auth"
 	"github.com/123panNextGen/123png-server/internal/domain"
 	"github.com/123panNextGen/123png-server/internal/httpserver"
@@ -43,10 +44,24 @@ type Service interface {
 	DownloadShared(ctx context.Context, token string, consume bool) (service.SharedDownload, error)
 }
 
+// AccountService is the user/account use-case interface required by the API.
+type AccountService interface {
+	Register(ctx context.Context, req account.RegisterRequest) (account.AuthResult, error)
+	Login(ctx context.Context, req account.LoginRequest) (account.AuthResult, error)
+	Logout(ctx context.Context, p auth.Principal) error
+	GetUser(ctx context.Context, id uuid.UUID) (domain.User, error)
+	CreateAPIKey(ctx context.Context, req account.CreateAPIKeyRequest) (auth.Key, string, error)
+	ListAPIKeys(ctx context.Context, p auth.Principal) ([]auth.Key, error)
+	RevokeAPIKey(ctx context.Context, p auth.Principal, id uuid.UUID) error
+	ListUsers(ctx context.Context, p auth.Principal, limit int) ([]domain.User, error)
+	UpdateUser(ctx context.Context, p auth.Principal, id uuid.UUID, params account.UpdateUserParams) (domain.User, error)
+}
+
 // Options configures the API server.
 type Options struct {
 	Service        Service
-	Keys           auth.Store
+	Accounts       AccountService
+	Auth           auth.Authenticator
 	Logger         *slog.Logger
 	Metrics        *metrics.Registry
 	RateLimiter    *ratelimit.Limiter
@@ -60,7 +75,8 @@ type Options struct {
 // Server serves the HTTP API.
 type Server struct {
 	svc            Service
-	keys           auth.Store
+	accounts       AccountService
+	auth           auth.Authenticator
 	logger         *slog.Logger
 	metrics        *metrics.Registry
 	limiter        *ratelimit.Limiter
@@ -77,8 +93,11 @@ func New(opts Options) (*Server, error) {
 	if opts.Service == nil {
 		return nil, errors.New("api: service is required")
 	}
-	if opts.Keys == nil {
-		return nil, errors.New("api: key store is required")
+	if opts.Accounts == nil {
+		return nil, errors.New("api: account service is required")
+	}
+	if opts.Auth == nil {
+		return nil, errors.New("api: authenticator is required")
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
@@ -91,7 +110,8 @@ func New(opts Options) (*Server, error) {
 	}
 	s := &Server{
 		svc:            opts.Service,
-		keys:           opts.Keys,
+		accounts:       opts.Accounts,
+		auth:           opts.Auth,
 		logger:         opts.Logger,
 		metrics:        opts.Metrics,
 		limiter:        opts.RateLimiter,
@@ -107,6 +127,15 @@ func New(opts Options) (*Server, error) {
 		mux.HandleFunc(pattern, handler)
 		patterns = append(patterns, pattern)
 	}
+	register("POST /api/v1/auth/register", s.handleRegister)
+	register("POST /api/v1/auth/login", s.handleLogin)
+	register("POST /api/v1/auth/logout", s.requireAuth(s.handleLogout))
+	register("GET /api/v1/me", s.require(auth.ScopeRead, s.handleMe))
+	register("GET /api/v1/me/api-keys", s.require(auth.ScopeRead, s.handleListMyKeys))
+	register("POST /api/v1/me/api-keys", s.require(auth.ScopeWrite, s.handleCreateMyKey))
+	register("DELETE /api/v1/me/api-keys/{id}", s.require(auth.ScopeWrite, s.handleRevokeMyKey))
+	register("GET /api/v1/admin/users", s.require(auth.ScopeAdmin, s.handleAdminListUsers))
+	register("PATCH /api/v1/admin/users/{id}", s.require(auth.ScopeAdmin, s.handleAdminUpdateUser))
 	register("GET /healthz", s.handleHealth)
 	register("GET /readyz", s.handleReady)
 	if s.metricsEnabled {
@@ -191,11 +220,21 @@ func (s *Server) handleWhoami(w http.ResponseWriter, r *http.Request) {
 			scopes = append(scopes, string(sc))
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"key_id": p.KeyID,
-		"name":   p.Name,
-		"scopes": scopes,
-	})
+	body := map[string]any{
+		"user_id":     p.UserID,
+		"username":    p.Username,
+		"is_admin":    p.IsAdmin,
+		"auth_method": p.AuthMethod,
+		"name":        p.Name,
+		"scopes":      scopes,
+	}
+	if p.KeyID != uuid.Nil {
+		body["key_id"] = p.KeyID
+	}
+	if p.SessionID != uuid.Nil {
+		body["session_id"] = p.SessionID
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {

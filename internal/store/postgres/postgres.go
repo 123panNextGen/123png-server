@@ -28,11 +28,14 @@ func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 // Pool exposes the underlying pool (used by admin tooling and probes).
 func (s *Store) Pool() *pgxpool.Pool { return s.pool }
 
-const keyRecordColumns = `id, name, key_hash, key_prefix, scopes, created_at, revoked_at`
+const keyRecordColumns = `k.id, k.user_id, u.username, u.is_admin, u.status,
+	k.name, k.key_hash, k.key_prefix, k.scopes, k.created_at, k.revoked_at`
 
 // FindAPIKey implements auth.Store.
 func (s *Store) FindAPIKey(ctx context.Context, hash [32]byte) (auth.Key, error) {
-	row := s.pool.QueryRow(ctx, `SELECT `+keyRecordColumns+` FROM api_keys WHERE key_hash = $1`, hash[:])
+	row := s.pool.QueryRow(ctx, `SELECT `+keyRecordColumns+`
+		FROM api_keys k JOIN users u ON u.id = k.user_id
+		WHERE k.key_hash = $1`, hash[:])
 	key, err := scanAPIKey(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -56,9 +59,9 @@ func (s *Store) CreateAPIKey(ctx context.Context, key auth.Key) error {
 	for _, sc := range key.Scopes {
 		scopes = append(scopes, string(sc))
 	}
-	_, err := s.pool.Exec(ctx, `INSERT INTO api_keys (id, name, key_hash, key_prefix, scopes, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6)`,
-		key.ID, key.Name, key.Hash[:], key.Prefix, scopes, key.CreatedAt)
+	_, err := s.pool.Exec(ctx, `INSERT INTO api_keys (id, user_id, name, key_hash, key_prefix, scopes, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		key.ID, key.UserID, key.Name, key.Hash[:], key.Prefix, scopes, key.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("insert api key: %w", err)
 	}
@@ -67,7 +70,9 @@ func (s *Store) CreateAPIKey(ctx context.Context, key auth.Key) error {
 
 // ListAPIKeys returns all keys, newest first.
 func (s *Store) ListAPIKeys(ctx context.Context) ([]auth.Key, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+keyRecordColumns+` FROM api_keys ORDER BY created_at DESC`)
+	rows, err := s.pool.Query(ctx, `SELECT `+keyRecordColumns+`
+		FROM api_keys k JOIN users u ON u.id = k.user_id
+		ORDER BY k.created_at DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("list api keys: %w", err)
 	}
@@ -104,15 +109,18 @@ func scanAPIKey(row scanner) (auth.Key, error) {
 		k       auth.Key
 		hash    []byte
 		scopes  []string
+		status  string
 		revoked *time.Time
 	)
-	if err := row.Scan(&k.ID, &k.Name, &hash, &k.Prefix, &scopes, &k.CreatedAt, &revoked); err != nil {
+	if err := row.Scan(&k.ID, &k.UserID, &k.Username, &k.IsAdmin, &status,
+		&k.Name, &hash, &k.Prefix, &scopes, &k.CreatedAt, &revoked); err != nil {
 		return auth.Key{}, err
 	}
 	copy(k.Hash[:], hash)
 	for _, sc := range scopes {
 		k.Scopes = append(k.Scopes, auth.Scope(sc))
 	}
+	k.UserStatus = domain.UserStatus(status)
 	k.RevokedAt = revoked
 	return k, nil
 }
@@ -441,12 +449,16 @@ func (s *Store) ListUnreferencedBlobs(ctx context.Context, olderThan time.Time, 
 // RecordAudit appends an audit event.
 func (s *Store) RecordAudit(ctx context.Context, ev domain.AuditEvent) error {
 	var (
-		actor  *uuid.UUID
-		fileID *uuid.UUID
-		hash   []byte
+		actor     *uuid.UUID
+		actorUser *uuid.UUID
+		fileID    *uuid.UUID
+		hash      []byte
 	)
 	if ev.ActorKeyID != uuid.Nil {
 		actor = &ev.ActorKeyID
+	}
+	if ev.ActorUserID != uuid.Nil {
+		actorUser = &ev.ActorUserID
 	}
 	if ev.FileID != uuid.Nil {
 		fileID = &ev.FileID
@@ -455,9 +467,9 @@ func (s *Store) RecordAudit(ctx context.Context, ev domain.AuditEvent) error {
 		hash = ev.Hash[:]
 	}
 	_, err := s.pool.Exec(ctx, `INSERT INTO audit_events
-		(actor_key_id, action, outcome, file_id, blob_hash, size_bytes, request_id, remote_addr)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-		actor, ev.Action, ev.Outcome, fileID, hash, ev.Size, ev.RequestID, ev.RemoteAddr)
+		(actor_key_id, actor_user_id, action, outcome, file_id, blob_hash, size_bytes, request_id, remote_addr)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		actor, actorUser, ev.Action, ev.Outcome, fileID, hash, ev.Size, ev.RequestID, ev.RemoteAddr)
 	if err != nil {
 		return fmt.Errorf("record audit event: %w", err)
 	}
@@ -470,9 +482,12 @@ func (s *Store) ListAudit(ctx context.Context, q domain.AuditQuery) ([]domain.Au
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	var actorParam, fileParam *uuid.UUID
+	var actorParam, userParam, fileParam *uuid.UUID
 	if q.ActorKeyID != uuid.Nil {
 		actorParam = &q.ActorKeyID
+	}
+	if q.ActorUserID != uuid.Nil {
+		userParam = &q.ActorUserID
 	}
 	if q.FileID != uuid.Nil {
 		fileParam = &q.FileID
@@ -482,7 +497,7 @@ func (s *Store) ListAudit(ctx context.Context, q domain.AuditQuery) ([]domain.Au
 		hashParam = q.Hash[:]
 	}
 	rows, err := s.pool.Query(ctx, `SELECT id, created_at,
-			COALESCE(actor_key_id::text, ''), action, outcome,
+			COALESCE(actor_key_id::text, ''), COALESCE(actor_user_id::text, ''), action, outcome,
 			COALESCE(file_id::text, ''), blob_hash, size_bytes,
 			COALESCE(request_id, ''), COALESCE(remote_addr, '')
 		FROM audit_events
@@ -490,10 +505,11 @@ func (s *Store) ListAudit(ctx context.Context, q domain.AuditQuery) ([]domain.Au
 		  AND ($2::timestamptz IS NULL OR created_at < $2)
 		  AND ($3::text = '' OR action = $3)
 		  AND ($4::uuid IS NULL OR actor_key_id = $4)
-		  AND ($5::uuid IS NULL OR file_id = $5)
-		  AND ($6::bytea IS NULL OR blob_hash = $6)
+		  AND ($5::uuid IS NULL OR actor_user_id = $5)
+		  AND ($6::uuid IS NULL OR file_id = $6)
+		  AND ($7::bytea IS NULL OR blob_hash = $7)
 		ORDER BY created_at DESC, id DESC
-		LIMIT $7`, q.After, q.Before, q.Action, actorParam, fileParam, hashParam, limit)
+		LIMIT $8`, q.After, q.Before, q.Action, actorParam, userParam, fileParam, hashParam, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list audit events: %w", err)
 	}
@@ -501,12 +517,13 @@ func (s *Store) ListAudit(ctx context.Context, q domain.AuditQuery) ([]domain.Au
 	out := make([]domain.AuditEvent, 0, limit)
 	for rows.Next() {
 		var (
-			ev        domain.AuditEvent
-			actorRaw  string
-			fileRaw   string
-			hashBytes []byte
+			ev           domain.AuditEvent
+			actorRaw     string
+			actorUserRaw string
+			fileRaw      string
+			hashBytes    []byte
 		)
-		if err := rows.Scan(&ev.ID, &ev.CreatedAt, &actorRaw, &ev.Action, &ev.Outcome,
+		if err := rows.Scan(&ev.ID, &ev.CreatedAt, &actorRaw, &actorUserRaw, &ev.Action, &ev.Outcome,
 			&fileRaw, &hashBytes, &ev.Size, &ev.RequestID, &ev.RemoteAddr); err != nil {
 			return nil, fmt.Errorf("scan audit event: %w", err)
 		}
@@ -516,6 +533,13 @@ func (s *Store) ListAudit(ctx context.Context, q domain.AuditQuery) ([]domain.Au
 				return nil, fmt.Errorf("parse audit actor: %w", err)
 			}
 			ev.ActorKeyID = id
+		}
+		if actorUserRaw != "" {
+			id, err := uuid.Parse(actorUserRaw)
+			if err != nil {
+				return nil, fmt.Errorf("parse audit user: %w", err)
+			}
+			ev.ActorUserID = id
 		}
 		if fileRaw != "" {
 			id, err := uuid.Parse(fileRaw)
@@ -544,6 +568,288 @@ func (s *Store) PruneAudit(ctx context.Context, cutoff time.Time) (int64, error)
 		return 0, fmt.Errorf("prune audit events: %w", err)
 	}
 	return tag.RowsAffected(), nil
+}
+
+// ---- users ----
+
+const userColumns = `id, username, email, is_admin, status, created_at, updated_at, last_login_at`
+
+// CreateUser inserts a user. passwordHash may be empty for machine accounts.
+func (s *Store) CreateUser(ctx context.Context, user domain.User, passwordHash string) error {
+	var email *string
+	if user.Email != nil {
+		email = user.Email
+	}
+	var hash any
+	if passwordHash != "" {
+		hash = passwordHash
+	}
+	_, err := s.pool.Exec(ctx, `INSERT INTO users
+		(id, username, email, password_hash, is_admin, status, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)`,
+		user.ID, user.Username, email, hash, user.IsAdmin, string(user.Status), user.CreatedAt)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return fmt.Errorf("%w: username or email already exists", domain.ErrConflict)
+		}
+		return fmt.Errorf("insert user: %w", err)
+	}
+	return nil
+}
+
+// FindUserByLogin resolves a username or email, returning the password hash.
+func (s *Store) FindUserByLogin(ctx context.Context, login string) (domain.User, string, error) {
+	row := s.pool.QueryRow(ctx, `SELECT `+userColumns+`, COALESCE(password_hash, '')
+		FROM users
+		WHERE lower(username) = lower($1) OR (email IS NOT NULL AND lower(email) = lower($1))
+		LIMIT 1`, login)
+	user, hash, err := scanUserWithHash(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.User{}, "", domain.ErrNotFound
+		}
+		return domain.User{}, "", fmt.Errorf("find user: %w", err)
+	}
+	return user, hash, nil
+}
+
+// GetUser fetches a user by id.
+func (s *Store) GetUser(ctx context.Context, id uuid.UUID) (domain.User, error) {
+	row := s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE id = $1`, id)
+	user, err := scanUser(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.User{}, domain.ErrNotFound
+		}
+		return domain.User{}, fmt.Errorf("get user: %w", err)
+	}
+	return user, nil
+}
+
+// ListUsers returns users newest first.
+func (s *Store) ListUsers(ctx context.Context, limit int) ([]domain.User, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+userColumns+` FROM users ORDER BY created_at DESC, id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list users: %w", err)
+	}
+	defer rows.Close()
+	out := make([]domain.User, 0, limit)
+	for rows.Next() {
+		user, err := scanUser(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan user: %w", err)
+		}
+		out = append(out, user)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list users: %w", err)
+	}
+	return out, nil
+}
+
+// CountActiveAdmins returns the number of enabled administrator accounts.
+func (s *Store) CountActiveAdmins(ctx context.Context) (int64, error) {
+	var n int64
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE is_admin AND status = 'active'`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count active admins: %w", err)
+	}
+	return n, nil
+}
+
+// UpdateUserStatus changes a user's status.
+func (s *Store) UpdateUserStatus(ctx context.Context, id uuid.UUID, status domain.UserStatus, now time.Time) (domain.User, error) {
+	row := s.pool.QueryRow(ctx, `UPDATE users SET status = $2, updated_at = $3 WHERE id = $1
+		RETURNING `+userColumns, id, string(status), now.UTC())
+	user, err := scanUser(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.User{}, domain.ErrNotFound
+		}
+		return domain.User{}, fmt.Errorf("update user status: %w", err)
+	}
+	return user, nil
+}
+
+// UpdateUserAdmin changes a user's administrator flag.
+func (s *Store) UpdateUserAdmin(ctx context.Context, id uuid.UUID, admin bool, now time.Time) (domain.User, error) {
+	row := s.pool.QueryRow(ctx, `UPDATE users SET is_admin = $2, updated_at = $3 WHERE id = $1
+		RETURNING `+userColumns, id, admin, now.UTC())
+	user, err := scanUser(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.User{}, domain.ErrNotFound
+		}
+		return domain.User{}, fmt.Errorf("update user admin: %w", err)
+	}
+	return user, nil
+}
+
+// SetUserPassword replaces the password hash.
+func (s *Store) SetUserPassword(ctx context.Context, id uuid.UUID, passwordHash string, now time.Time) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE users SET password_hash = $2, updated_at = $3 WHERE id = $1`, id, passwordHash, now.UTC())
+	if err != nil {
+		return fmt.Errorf("set user password: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+// UpdateLastLogin records a successful login.
+func (s *Store) UpdateLastLogin(ctx context.Context, id uuid.UUID, at time.Time) error {
+	if _, err := s.pool.Exec(ctx, `UPDATE users SET last_login_at = $2, updated_at = $2 WHERE id = $1`, id, at.UTC()); err != nil {
+		return fmt.Errorf("update last login: %w", err)
+	}
+	return nil
+}
+
+func scanUser(row scanner) (domain.User, error) {
+	var (
+		user   domain.User
+		email  *string
+		status string
+		last   *time.Time
+	)
+	if err := row.Scan(&user.ID, &user.Username, &email, &user.IsAdmin, &status,
+		&user.CreatedAt, &user.UpdatedAt, &last); err != nil {
+		return domain.User{}, err
+	}
+	user.Email = email
+	user.Status = domain.UserStatus(status)
+	user.LastLoginAt = last
+	return user, nil
+}
+
+func scanUserWithHash(row scanner) (domain.User, string, error) {
+	var (
+		user   domain.User
+		email  *string
+		status string
+		hash   string
+		last   *time.Time
+	)
+	if err := row.Scan(&user.ID, &user.Username, &email, &user.IsAdmin, &status,
+		&user.CreatedAt, &user.UpdatedAt, &last, &hash); err != nil {
+		return domain.User{}, "", err
+	}
+	user.Email = email
+	user.Status = domain.UserStatus(status)
+	user.LastLoginAt = last
+	return user, hash, nil
+}
+
+// ---- sessions ----
+
+// CreateSession inserts a login session.
+func (s *Store) CreateSession(ctx context.Context, session domain.Session) error {
+	// Opportunistically prune this user's expired/revoked sessions on login so
+	// the table stays bounded without a global cleanup job.
+	_, err := s.pool.Exec(ctx, `WITH pruned AS (
+			DELETE FROM sessions
+			WHERE user_id = $2 AND (expires_at < now() OR revoked_at IS NOT NULL)
+		)
+		INSERT INTO sessions (id, user_id, token_hash, token_prefix, created_at, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6)`,
+		session.ID, session.UserID, session.TokenHash[:], session.TokenPrefix,
+		session.CreatedAt.UTC(), session.ExpiresAt.UTC())
+	if err != nil {
+		return fmt.Errorf("insert session: %w", err)
+	}
+	return nil
+}
+
+// FindSessionByHash resolves a session and its user.
+func (s *Store) FindSessionByHash(ctx context.Context, hash [32]byte) (domain.Session, domain.User, error) {
+	row := s.pool.QueryRow(ctx, `SELECT
+			s.id, s.user_id, s.token_prefix, s.created_at, s.expires_at, s.last_seen_at, s.revoked_at,
+			u.id, u.username, u.email, u.is_admin, u.status, u.created_at, u.updated_at, u.last_login_at
+		FROM sessions s JOIN users u ON u.id = s.user_id
+		WHERE s.token_hash = $1`, hash[:])
+	var (
+		session domain.Session
+		user    domain.User
+		email   *string
+		status  string
+		last    *time.Time
+	)
+	err := row.Scan(&session.ID, &session.UserID, &session.TokenPrefix, &session.CreatedAt,
+		&session.ExpiresAt, &session.LastSeenAt, &session.RevokedAt,
+		&user.ID, &user.Username, &email, &user.IsAdmin, &status,
+		&user.CreatedAt, &user.UpdatedAt, &last)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Session{}, domain.User{}, domain.ErrNotFound
+		}
+		return domain.Session{}, domain.User{}, fmt.Errorf("find session: %w", err)
+	}
+	user.Email = email
+	user.Status = domain.UserStatus(status)
+	user.LastLoginAt = last
+	return session, user, nil
+}
+
+// RevokeSession marks a session as revoked.
+func (s *Store) RevokeSession(ctx context.Context, id uuid.UUID, now time.Time) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE sessions SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL`, id, now.UTC())
+	if err != nil {
+		return false, fmt.Errorf("revoke session: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// RevokeUserSessions revokes every active session of a user.
+func (s *Store) RevokeUserSessions(ctx context.Context, userID uuid.UUID, now time.Time) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE sessions SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL`, userID, now.UTC())
+	if err != nil {
+		return 0, fmt.Errorf("revoke user sessions: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// ListAPIKeysByUser lists a user's API keys.
+func (s *Store) ListAPIKeysByUser(ctx context.Context, userID uuid.UUID) ([]auth.Key, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+keyRecordColumns+`
+		FROM api_keys k JOIN users u ON u.id = k.user_id
+		WHERE k.user_id = $1 ORDER BY k.created_at DESC`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list user api keys: %w", err)
+	}
+	defer rows.Close()
+	out := make([]auth.Key, 0, 8)
+	for rows.Next() {
+		key, err := scanAPIKey(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan user api key: %w", err)
+		}
+		out = append(out, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list user api keys: %w", err)
+	}
+	return out, nil
+}
+
+// RevokeAPIKeyForUser revokes one of the user's keys and returns its hash so
+// the authentication cache can be invalidated immediately.
+func (s *Store) RevokeAPIKeyForUser(ctx context.Context, id, userID uuid.UUID) (bool, [32]byte, error) {
+	var hash []byte
+	err := s.pool.QueryRow(ctx, `UPDATE api_keys SET revoked_at = now()
+		WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+		RETURNING key_hash`, id, userID).Scan(&hash)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, [32]byte{}, nil
+		}
+		return false, [32]byte{}, fmt.Errorf("revoke user api key: %w", err)
+	}
+	var out [32]byte
+	copy(out[:], hash)
+	return true, out, nil
 }
 
 // CreateShare inserts a signed share link record.

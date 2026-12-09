@@ -1,23 +1,94 @@
 # HTTP API
 
-Base path: `/api/v1`。除健康检查与指标外，所有接口都需要 API Key。
+Base path: `/api/v1`。除健康检查、指标、注册/登录和分享下载外，所有接口都需要认证。
 
 ## 认证
 
-```http
-Authorization: Bearer pnk_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-```
+支持两种凭证（均放在 `Authorization: Bearer <token>`，API Key 也可放在 `X-API-Key`）：
 
-或等价：
+| 凭证 | 格式 | 说明 |
+| --- | --- | --- |
+| 登录会话 | `ses_` + 43 字符 | 注册/登录返回，默认 30 天；可登出撤销 |
+| API Key | `pnk_` + 43 字符 | 编程访问；用户通过 `/api/v1/me/api-keys` 自助创建/撤销 |
 
-```http
-X-API-Key: pnk_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-```
-
-- Token 格式：`pnk_` + 43 字符 base64url（32 字节随机数）。
-- 作用域：`read`（读元数据/内容）、`write`（上传/删除/恢复）、`admin`（跨所有者访问、查看回收站内容、全局 hash 预检）。
+- 作用域：`read`（读元数据/内容）、`write`（上传/删除/恢复/分享）、`admin`（跨用户访问、用户管理、全局 hash 预检）。
+- 会话的作用域固定为 `read`+`write`，管理员用户的会话额外拥有 `admin`。
+- API Key 的作用域在创建时指定；只有持有 `admin` 作用域的凭证才能创建 `admin` 作用域的 Key。
 - 失败返回 `401`，响应头 `WWW-Authenticate: Bearer realm="123png"`。
-- 每个 Key 默认 50 rps / burst 100 的令牌桶限流，超限返回 `429` 与 `Retry-After: 1`。
+- 每个用户默认 50 rps / burst 100 的令牌桶限流，超限返回 `429` 与 `Retry-After: 1`；注册/登录按来源 IP 限流。
+
+## 账户与用户
+
+### 注册
+
+```
+POST /api/v1/auth/register
+Content-Type: application/json
+
+{"username":"alice","email":"alice@example.com","password":"alice-password-123"}
+```
+
+- 用户名 3–32（字母/数字开头，可含 `.` `_` `-`）；密码 8–72 字节；邮箱可选且唯一（大小写不敏感）。
+- 默认开放注册；服务端可用 `AUTH_REGISTRATION_ENABLED=false` 关闭，关闭后返回 `403`。
+- `201 Created`，创建用户并直接返回登录会话（邮箱验证尚未实现）：
+
+```json
+{
+  "user": {
+    "id": "…", "username": "alice", "email": "alice@example.com",
+    "is_admin": false, "status": "active",
+    "created_at": "…", "updated_at": "…", "last_login_at": "…"
+  },
+  "session": {
+    "token": "ses_…", "session_id": "…", "expires_at": "…"
+  }
+}
+```
+
+### 登录 / 登出
+
+```
+POST /api/v1/auth/login
+{"login":"alice","password":"alice-password-123"}
+
+POST /api/v1/auth/logout      # 需要认证，撤销当前会话
+```
+
+- `login` 可填用户名或邮箱；错误统一返回 `401 invalid_credentials`（避免枚举用户）；禁用账户返回 `403`。
+- 登录成功后返回与注册相同的结构（新会话）。
+- 登出 `204`；使用 API Key 调用时为幂等 no-op。
+
+### 当前用户
+
+```
+GET /api/v1/me
+```
+
+返回 `User` 对象（不包含密码哈希）。
+
+### 自助 API Key
+
+```
+GET    /api/v1/me/api-keys
+POST   /api/v1/me/api-keys   {"name":"ci","scopes":["read","write"]}
+DELETE /api/v1/me/api-keys/{id}
+```
+
+- `POST` 返回 `201`：`{"key":{…},"token":"pnk_…"}`；令牌**只返回一次**。
+- 列表只返回前缀/作用域/状态，不返回令牌；撤销立即生效（同时失效鉴权缓存）。
+- 只有管理员凭证可创建 `admin` 作用域 Key。
+
+### 管理员用户管理
+
+```
+GET   /api/v1/admin/users?limit=100
+PATCH /api/v1/admin/users/{id}   {"status":"disabled"}   # 或 {"is_admin":true}
+```
+
+- 需要 `admin` 作用域。
+- 禁用用户会撤销其所有会话，并使其 API Key 立即失效（缓存被清空）。
+- 不允许管理员禁用自己或移除自己的管理员角色。
+- 管理员账户通过 CLI 创建：`admin create-user -username admin -password '…' -admin`。
 
 ## 通用约定
 
@@ -40,8 +111,9 @@ X-API-Key: pnk_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 | HTTP | code | 含义 |
 | --- | --- | --- |
 | 400 | `invalid_request` | 参数/文件名/媒体类型/UUID/hash/JSON 非法 |
-| 401 | `unauthorized` | 缺少或无效 Key |
-| 403 | `forbidden` | 缺少作用域或非文件所有者 |
+| 401 | `unauthorized` | 缺少或无效凭证 |
+| 401 | `invalid_credentials` | 用户名/邮箱或密码错误 |
+| 403 | `forbidden` | 缺少作用域、非所有者、账户被禁用或注册已关闭 |
 | 404 | `not_found` | 文件/内容/路由不存在（含不在回收站中的文件） |
 | 409 | `conflict` | `X-File-Id`/`file_id` 已存在但内容/所有者不同，或文件在回收站 |
 | 413 | `too_large` | 请求体超过 `MAX_UPLOAD_BYTES` |
@@ -49,7 +121,7 @@ X-API-Key: pnk_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 | 429 | `rate_limited` | 超出 Key 限流 |
 | 500 | `internal` | 内部错误（详情仅记录在服务端日志） |
 | 504 | `timeout` | 请求超时 |
-| 507 | `quota_exceeded` | 超出按 Key 或全局配额 |
+| 507 | `quota_exceeded` | 超出用户或全局配额 |
 
 ## 数据结构
 
@@ -88,7 +160,7 @@ POST /api/v1/files
 - `201 Created`：新建文件（`deduplicated` 表示是否复用 Blob）。
 - `200 OK`：相同 `X-File-Id` 与内容的重试。
 - `409 Conflict`：同 ID 不同内容/所有者，或目标文件仍在回收站。
-- `507`：超出配额（按 Key 文件数/字节或全局存储上限）。
+- `507`：超出配额（按用户文件数/字节或全局存储上限）。
 - 超过 `MAX_UPLOAD_BYTES` 返回 `413`；请求体不会整体读入内存。
 
 ```bash
@@ -108,7 +180,7 @@ GET  /api/v1/blobs/{hash}
 HEAD /api/v1/blobs/{hash}
 ```
 
-- 仅当当前 Key 拥有该内容的**活跃文件**时返回 `200`（管理员可全局探测）。
+- 仅当当前用户拥有该内容的**活跃文件**时返回 `200`（管理员可全局探测）。
 - 响应头：`ETag`、`X-Blob-Hash`、`X-Blob-Size`。
 - GET 响应体：`{"exists":true,"hash":"...","size":123}`。
 - 不拥有该内容时返回 `404`（不泄露全局存在性）。
@@ -291,15 +363,21 @@ POST /api/v1/files/{id}/restore
 - 从回收站恢复，返回 `200` 与文件元数据；对未删除文件幂等。
 - 普通 Key 仅能恢复自己的文件；`admin` 可跨所有者。
 
-## 当前 Key
+## 当前凭证
 
 ```
 GET /api/v1/whoami
 ```
 
 ```json
-{"key_id":"0b0e...","name":"dev","scopes":["read","write"]}
+{
+  "user_id": "…", "username": "alice", "is_admin": false,
+  "auth_method": "session", "session_id": "…",
+  "name": "alice", "scopes": ["read", "write"]
+}
 ```
+
+API Key 认证时返回 `key_id` 而非 `session_id`，`auth_method` 为 `api_key`。
 
 ## 健康检查与指标
 

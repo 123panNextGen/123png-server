@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/123panNextGen/123png-server/internal/account"
 	"github.com/123panNextGen/123png-server/internal/auth"
 	"github.com/123panNextGen/123png-server/internal/domain"
 	"github.com/123panNextGen/123png-server/internal/metrics"
@@ -372,23 +373,280 @@ func (f *fakeService) HasHash(_ context.Context, p auth.Principal, hash [32]byte
 	return 0, false, nil
 }
 
-type fakeKeys struct {
-	keys map[[32]byte]auth.Key
+type fakeAuthenticator struct {
+	mu     sync.Mutex
+	tokens map[string]auth.Principal
 }
 
-func (f *fakeKeys) FindAPIKey(_ context.Context, hash [32]byte) (auth.Key, error) {
-	if k, ok := f.keys[hash]; ok {
-		return k, nil
+func newFakeAuthenticator() *fakeAuthenticator {
+	return &fakeAuthenticator{tokens: make(map[string]auth.Principal)}
+}
+
+func (f *fakeAuthenticator) Authenticate(_ context.Context, token string) (auth.Principal, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p, ok := f.tokens[token]; ok {
+		return p, nil
 	}
-	return auth.Key{}, auth.ErrKeyNotFound
+	return auth.Principal{}, auth.ErrKeyNotFound
+}
+
+func (f *fakeAuthenticator) add(token string, p auth.Principal) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tokens[token] = p
+}
+
+func (f *fakeAuthenticator) remove(token string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.tokens, token)
+}
+
+func (f *fakeAuthenticator) removeUser(userID uuid.UUID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for token, p := range f.tokens {
+		if p.UserID == userID {
+			delete(f.tokens, token)
+		}
+	}
+}
+
+// fakeAccounts is an in-memory AccountService used for handler wiring tests.
+type fakeAccounts struct {
+	mu          sync.Mutex
+	auth        *fakeAuthenticator
+	users       map[uuid.UUID]domain.User
+	passwords   map[uuid.UUID]string
+	keys        map[uuid.UUID]auth.Key
+	keyTokens   map[uuid.UUID]string
+	sessions    map[uuid.UUID]string
+	registerErr error
+	loginErr    error
+	logouts     int
+}
+
+func newFakeAccounts(authn *fakeAuthenticator) *fakeAccounts {
+	return &fakeAccounts{
+		auth:      authn,
+		users:     make(map[uuid.UUID]domain.User),
+		passwords: make(map[uuid.UUID]string),
+		keys:      make(map[uuid.UUID]auth.Key),
+		keyTokens: make(map[uuid.UUID]string),
+		sessions:  make(map[uuid.UUID]string),
+	}
+}
+
+func (f *fakeAccounts) addUser(u domain.User, password string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.users[u.ID] = u
+	if password != "" {
+		f.passwords[u.ID] = password
+	}
+}
+
+func (f *fakeAccounts) issue(user domain.User) (account.AuthResult, error) {
+	token, _, _, err := auth.GenerateSessionToken()
+	if err != nil {
+		return account.AuthResult{}, err
+	}
+	sessionID := uuid.New()
+	scopes := map[auth.Scope]bool{auth.ScopeRead: true, auth.ScopeWrite: true}
+	if user.IsAdmin {
+		scopes[auth.ScopeAdmin] = true
+	}
+	f.auth.add(token, auth.Principal{
+		UserID: user.ID, Username: user.Username, IsAdmin: user.IsAdmin,
+		SessionID: sessionID, Name: user.Username, AuthMethod: "session", Scopes: scopes,
+	})
+	f.sessions[sessionID] = token
+	now := time.Now().UTC()
+	return account.AuthResult{User: user, Token: token, SessionID: sessionID, ExpiresAt: now.Add(time.Hour)}, nil
+}
+
+func (f *fakeAccounts) Register(_ context.Context, req account.RegisterRequest) (account.AuthResult, error) {
+	f.mu.Lock()
+	if f.registerErr != nil {
+		err := f.registerErr
+		f.mu.Unlock()
+		return account.AuthResult{}, err
+	}
+	now := time.Now().UTC()
+	user := domain.User{ID: uuid.New(), Username: req.Username, IsAdmin: false, Status: domain.UserActive, CreatedAt: now, UpdatedAt: now}
+	if req.Email != "" {
+		email := req.Email
+		user.Email = &email
+	}
+	f.users[user.ID] = user
+	f.passwords[user.ID] = req.Password
+	f.mu.Unlock()
+	return f.issue(user)
+}
+
+func (f *fakeAccounts) Login(_ context.Context, req account.LoginRequest) (account.AuthResult, error) {
+	f.mu.Lock()
+	if f.loginErr != nil {
+		err := f.loginErr
+		f.mu.Unlock()
+		return account.AuthResult{}, err
+	}
+	var found *domain.User
+	for _, u := range f.users {
+		if u.Username == req.Login || (u.Email != nil && *u.Email == req.Login) {
+			cpy := u
+			found = &cpy
+			break
+		}
+	}
+	password := ""
+	if found != nil {
+		password = f.passwords[found.ID]
+	}
+	f.mu.Unlock()
+	if found == nil || password == "" || password != req.Password {
+		return account.AuthResult{}, account.ErrInvalidCredentials
+	}
+	if found.Status != domain.UserActive {
+		return account.AuthResult{}, domain.ErrForbidden
+	}
+	return f.issue(*found)
+}
+
+func (f *fakeAccounts) Logout(_ context.Context, p auth.Principal) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if token, ok := f.sessions[p.SessionID]; ok {
+		f.auth.remove(token)
+		delete(f.sessions, p.SessionID)
+	}
+	f.logouts++
+	return nil
+}
+
+func (f *fakeAccounts) GetUser(_ context.Context, id uuid.UUID) (domain.User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[id]
+	if !ok {
+		return domain.User{}, domain.ErrNotFound
+	}
+	return u, nil
+}
+
+func (f *fakeAccounts) CreateAPIKey(_ context.Context, req account.CreateAPIKeyRequest) (auth.Key, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	scopes := req.Scopes
+	if len(scopes) == 0 {
+		scopes = []auth.Scope{auth.ScopeRead, auth.ScopeWrite}
+	}
+	for _, sc := range scopes {
+		if sc == auth.ScopeAdmin && !req.Principal.IsAdmin {
+			return auth.Key{}, "", domain.ErrForbidden
+		}
+	}
+	token, hash, prefix, err := auth.GenerateToken()
+	if err != nil {
+		return auth.Key{}, "", err
+	}
+	key := auth.Key{
+		ID: uuid.New(), UserID: req.Principal.UserID, Username: req.Principal.Username,
+		Name: req.Name, Hash: hash, Prefix: prefix, Scopes: scopes, CreatedAt: time.Now().UTC(),
+	}
+	f.keys[key.ID] = key
+	f.keyTokens[key.ID] = token
+	scopeMap := make(map[auth.Scope]bool, len(scopes))
+	for _, sc := range scopes {
+		scopeMap[sc] = true
+	}
+	f.auth.add(token, auth.Principal{
+		UserID: key.UserID, Username: key.Username, IsAdmin: req.Principal.IsAdmin,
+		KeyID: key.ID, Name: key.Name, AuthMethod: "api_key", Scopes: scopeMap,
+	})
+	return key, token, nil
+}
+
+func (f *fakeAccounts) ListAPIKeys(_ context.Context, p auth.Principal) ([]auth.Key, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []auth.Key
+	for _, k := range f.keys {
+		if k.UserID == p.UserID {
+			out = append(out, k)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeAccounts) RevokeAPIKey(_ context.Context, p auth.Principal, id uuid.UUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key, ok := f.keys[id]
+	if !ok || key.UserID != p.UserID {
+		return domain.ErrNotFound
+	}
+	now := time.Now().UTC()
+	key.RevokedAt = &now
+	f.keys[id] = key
+	if token, ok := f.keyTokens[id]; ok {
+		f.auth.remove(token)
+	}
+	return nil
+}
+
+func (f *fakeAccounts) ListUsers(_ context.Context, p auth.Principal, limit int) ([]domain.User, error) {
+	if !p.Has(auth.ScopeAdmin) {
+		return nil, domain.ErrForbidden
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]domain.User, 0, len(f.users))
+	for _, u := range f.users {
+		out = append(out, u)
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (f *fakeAccounts) UpdateUser(_ context.Context, p auth.Principal, id uuid.UUID, params account.UpdateUserParams) (domain.User, error) {
+	if !p.Has(auth.ScopeAdmin) {
+		return domain.User{}, domain.ErrForbidden
+	}
+	if id == p.UserID && ((params.Status != nil && *params.Status == domain.UserDisabled) || (params.IsAdmin != nil && !*params.IsAdmin)) {
+		return domain.User{}, domain.ErrInvalid
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[id]
+	if !ok {
+		return domain.User{}, domain.ErrNotFound
+	}
+	if params.Status != nil {
+		u.Status = *params.Status
+	}
+	if params.IsAdmin != nil {
+		u.IsAdmin = *params.IsAdmin
+	}
+	u.UpdatedAt = time.Now().UTC()
+	f.users[id] = u
+	if u.Status == domain.UserDisabled {
+		f.auth.removeUser(id)
+	}
+	return u, nil
 }
 
 type testAPI struct {
-	server *Server
-	svc    *fakeService
-	keys   *fakeKeys
-	token  string
-	key    auth.Key
+	server   *Server
+	svc      *fakeService
+	accounts *fakeAccounts
+	authn    *fakeAuthenticator
+	token    string
+	key      auth.Key
+	user     domain.User
 }
 
 type testAPIOptions struct {
@@ -412,15 +670,36 @@ func newTestAPI(t *testing.T, opts testAPIOptions) *testAPI {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := auth.Key{
-		ID: uuid.New(), Name: "test", Hash: hash, Prefix: prefix, Scopes: opts.scopes, CreatedAt: time.Now(),
+	isAdmin := false
+	for _, sc := range opts.scopes {
+		if sc == auth.ScopeAdmin {
+			isAdmin = true
+		}
 	}
-	keys := &fakeKeys{keys: map[[32]byte]auth.Key{hash: key}}
+	now := time.Now().UTC()
+	user := domain.User{ID: uuid.New(), Username: "tester", IsAdmin: isAdmin, Status: domain.UserActive, CreatedAt: now, UpdatedAt: now}
+	key := auth.Key{
+		ID: uuid.New(), UserID: user.ID, Username: user.Username, IsAdmin: isAdmin,
+		UserStatus: domain.UserActive, Name: "test", Hash: hash, Prefix: prefix,
+		Scopes: opts.scopes, CreatedAt: now,
+	}
+	scopeMap := make(map[auth.Scope]bool, len(opts.scopes))
+	for _, sc := range opts.scopes {
+		scopeMap[sc] = true
+	}
+	authn := newFakeAuthenticator()
+	authn.add(token, auth.Principal{
+		UserID: user.ID, Username: user.Username, IsAdmin: isAdmin,
+		KeyID: key.ID, Name: key.Name, AuthMethod: "api_key", Scopes: scopeMap,
+	})
+	accounts := newFakeAccounts(authn)
+	accounts.addUser(user, "correct")
 	svc := newFakeService(opts.maxUpload)
 	svc.quota = opts.quota
 	srv, err := New(Options{
 		Service:        svc,
-		Keys:           keys,
+		Accounts:       accounts,
+		Auth:           authn,
 		Logger:         slog.New(slog.DiscardHandler),
 		Metrics:        metrics.NewRegistry(),
 		RateLimiter:    opts.limiter,
@@ -432,7 +711,7 @@ func newTestAPI(t *testing.T, opts testAPIOptions) *testAPI {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &testAPI{server: srv, svc: svc, keys: keys, token: token, key: key}
+	return &testAPI{server: srv, svc: svc, accounts: accounts, authn: authn, token: token, key: key, user: user}
 }
 
 func (a *testAPI) request(t *testing.T, method, path string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
@@ -1144,5 +1423,189 @@ func TestBatchRestoreAPI(t *testing.T) {
 	rec = api.request(t, http.MethodGet, "/api/v1/files?state=deleted", nil, nil)
 	if list := decodeJSON[listResponse](t, rec); len(list.Items) != 0 {
 		t.Fatalf("trash not empty: %d", len(list.Items))
+	}
+}
+
+func (a *testAPI) bearerRequest(t *testing.T, method, path, token string, body io.Reader) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, body)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	a.server.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestRegistrationAndSessionAuth(t *testing.T) {
+	t.Parallel()
+	api := newTestAPI(t, testAPIOptions{})
+
+	body, _ := json.Marshal(map[string]any{
+		"username": "newuser", "email": "new@example.com", "password": "password123",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	api.server.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register = %d body=%s", rec.Code, rec.Body.String())
+	}
+	reg := decodeJSON[authResponse](t, rec)
+	if !strings.HasPrefix(reg.Session.Token, auth.SessionPrefix) || reg.User.Username != "newuser" {
+		t.Fatalf("register response = %+v", reg)
+	}
+
+	rec = api.bearerRequest(t, http.MethodGet, "/api/v1/me", reg.Session.Token, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("me = %d body=%s", rec.Code, rec.Body.String())
+	}
+	me := decodeJSON[userResponse](t, rec)
+	if me.ID != reg.User.ID || me.Email == nil || *me.Email != "new@example.com" {
+		t.Fatalf("me = %+v", me)
+	}
+
+	// Login by email.
+	body, _ = json.Marshal(map[string]any{"login": "new@example.com", "password": "password123"})
+	rec = api.publicJSON(t, http.MethodPost, "/api/v1/auth/login", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login = %d body=%s", rec.Code, rec.Body.String())
+	}
+	login := decodeJSON[authResponse](t, rec)
+	if login.User.ID != reg.User.ID || login.Session.Token == "" {
+		t.Fatalf("login = %+v", login)
+	}
+
+	// Wrong password is generic 401.
+	body, _ = json.Marshal(map[string]any{"login": "newuser", "password": "wrong"})
+	rec = api.publicJSON(t, http.MethodPost, "/api/v1/auth/login", body)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad login = %d", rec.Code)
+	}
+	var errBody errorResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &errBody)
+	if errBody.Error.Code != "invalid_credentials" {
+		t.Fatalf("error code = %q", errBody.Error.Code)
+	}
+
+	// Logout invalidates the session.
+	rec = api.bearerRequest(t, http.MethodPost, "/api/v1/auth/logout", login.Session.Token, nil)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("logout = %d", rec.Code)
+	}
+	rec = api.bearerRequest(t, http.MethodGet, "/api/v1/me", login.Session.Token, nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("session after logout = %d", rec.Code)
+	}
+}
+
+func (a *testAPI) publicJSON(t *testing.T, method, path string, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	a.server.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestSelfServiceAPIKeys(t *testing.T) {
+	t.Parallel()
+	api := newTestAPI(t, testAPIOptions{})
+
+	body, _ := json.Marshal(map[string]any{"name": "ci", "scopes": []string{"read"}})
+	rec := api.request(t, http.MethodPost, "/api/v1/me/api-keys", bytes.NewReader(body), nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create key = %d body=%s", rec.Code, rec.Body.String())
+	}
+	created := decodeJSON[apiKeyCreateResponse](t, rec)
+	if !strings.HasPrefix(created.Token, auth.TokenPrefix) || created.Key.UserID != api.user.ID {
+		t.Fatalf("created key = %+v", created)
+	}
+
+	// Listing never returns the token.
+	rec = api.request(t, http.MethodGet, "/api/v1/me/api-keys", nil, nil)
+	if rec.Code != http.StatusOK || bytes.Contains(rec.Body.Bytes(), []byte(created.Token)) {
+		t.Fatalf("list keys = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// The new key authenticates and can read but not write.
+	if rec = api.bearerRequest(t, http.MethodGet, "/api/v1/me", created.Token, nil); rec.Code != http.StatusOK {
+		t.Fatalf("new key me = %d", rec.Code)
+	}
+	rec = api.request(t, http.MethodPost, "/api/v1/files", bytes.NewReader([]byte("x")), map[string]string{
+		"Authorization": "Bearer " + created.Token,
+		"X-File-Name":   "a.txt",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("read-only key upload = %d", rec.Code)
+	}
+
+	// Admin-scoped keys require an administrator.
+	body, _ = json.Marshal(map[string]any{"name": "admin", "scopes": []string{"admin"}})
+	rec = api.request(t, http.MethodPost, "/api/v1/me/api-keys", bytes.NewReader(body), nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("admin scope = %d", rec.Code)
+	}
+
+	rec = api.request(t, http.MethodDelete, "/api/v1/me/api-keys/"+created.Key.ID.String(), nil, nil)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("revoke key = %d", rec.Code)
+	}
+	if rec = api.bearerRequest(t, http.MethodGet, "/api/v1/me", created.Token, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked key = %d", rec.Code)
+	}
+}
+
+func TestAdminUserEndpoints(t *testing.T) {
+	t.Parallel()
+	api := newTestAPI(t, testAPIOptions{scopes: []auth.Scope{auth.ScopeRead, auth.ScopeWrite, auth.ScopeAdmin}})
+
+	target := domain.User{ID: uuid.New(), Username: "target", Status: domain.UserActive, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+	api.accounts.addUser(target, "password123")
+
+	rec := api.request(t, http.MethodGet, "/api/v1/admin/users", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin list = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var users struct {
+		Items []userResponse `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &users); err != nil || len(users.Items) != 2 {
+		t.Fatalf("users = %+v, %v", users, err)
+	}
+
+	body, _ := json.Marshal(map[string]any{"status": "disabled"})
+	rec = api.request(t, http.MethodPatch, "/api/v1/admin/users/"+target.ID.String(), bytes.NewReader(body), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin update = %d body=%s", rec.Code, rec.Body.String())
+	}
+	updated := decodeJSON[userResponse](t, rec)
+	if updated.Status != "disabled" {
+		t.Fatalf("updated = %+v", updated)
+	}
+
+	// Self-disable and invalid status are rejected.
+	body, _ = json.Marshal(map[string]any{"status": "disabled"})
+	if rec = api.request(t, http.MethodPatch, "/api/v1/admin/users/"+api.user.ID.String(), bytes.NewReader(body), nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("self disable = %d", rec.Code)
+	}
+	body, _ = json.Marshal(map[string]any{"status": "bogus"})
+	if rec = api.request(t, http.MethodPatch, "/api/v1/admin/users/"+target.ID.String(), bytes.NewReader(body), nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad status = %d", rec.Code)
+	}
+
+	// Non-admin keys are forbidden.
+	readonly := newTestAPI(t, testAPIOptions{scopes: []auth.Scope{auth.ScopeRead}})
+	if rec = readonly.request(t, http.MethodGet, "/api/v1/admin/users", nil, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin list = %d", rec.Code)
+	}
+}
+
+func TestRegistrationDisabledAPI(t *testing.T) {
+	t.Parallel()
+	api := newTestAPI(t, testAPIOptions{})
+	api.accounts.registerErr = domain.ErrForbidden
+	body, _ := json.Marshal(map[string]any{"username": "nope", "password": "password123"})
+	rec := api.publicJSON(t, http.MethodPost, "/api/v1/auth/register", body)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("disabled registration = %d", rec.Code)
 	}
 }

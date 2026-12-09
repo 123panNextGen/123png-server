@@ -11,12 +11,14 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/123panNextGen/123png-server/internal/account"
 	"github.com/123panNextGen/123png-server/internal/auth"
 	"github.com/123panNextGen/123png-server/internal/config"
 	"github.com/123panNextGen/123png-server/internal/db"
@@ -39,6 +41,16 @@ func main() {
 	switch cmd {
 	case "migrate":
 		err = cmdMigrate(args)
+	case "create-user":
+		err = cmdCreateUser(args)
+	case "list-users":
+		err = cmdListUsers(args)
+	case "reset-password":
+		err = cmdResetPassword(args)
+	case "set-user-status":
+		err = cmdSetUserStatus(args)
+	case "set-admin":
+		err = cmdSetAdmin(args)
 	case "create-key":
 		err = cmdCreateKey(args)
 	case "list-keys":
@@ -74,6 +86,11 @@ func usage() {
 
 Commands:
   migrate                Apply pending database migrations
+  create-user            Create a user (password optional for machine users)
+  list-users             List users
+  reset-password         Reset a user's password (revokes sessions)
+  set-user-status        Enable/disable a user
+  set-admin              Grant or revoke the administrator role
   create-key             Create an API key (token is printed once)
   list-keys              List API keys
   revoke-key             Revoke an API key
@@ -160,6 +177,7 @@ func cmdCreateKey(args []string) error {
 	fs := flags("create-key")
 	name := fs.String("name", "", "human readable key name (required)")
 	scopesRaw := fs.String("scopes", "read,write", "comma separated scopes: read,write,admin")
+	userRef := fs.String("user", "", "user id or username to attach the key to (default: create a machine user)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -177,13 +195,62 @@ func cmdCreateKey(args []string) error {
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	e, closeFn, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+
+	user, err := resolveUser(ctx, e.repo, *userRef)
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		// Backwards-compatible behaviour: create a machine account.
+		now := time.Now().UTC()
+		user = &domain.User{
+			ID:        uuid.New(),
+			Username:  "machine-" + strings.ReplaceAll(uuid.NewString(), "-", ""),
+			Status:    domain.UserActive,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		if err := e.repo.CreateUser(ctx, *user, ""); err != nil {
+			return fmt.Errorf("create machine user: %w", err)
+		}
+	}
+	for _, sc := range scopes {
+		if sc == auth.ScopeAdmin && !user.IsAdmin {
+			return fmt.Errorf("user %s is not an administrator; cannot grant the admin scope", user.Username)
+		}
+	}
 	key := auth.Key{
 		ID:        uuid.New(),
+		UserID:    user.ID,
 		Name:      *name,
 		Hash:      hash,
 		Prefix:    prefix,
 		Scopes:    scopes,
 		CreatedAt: time.Now().UTC(),
+	}
+	if err := e.repo.CreateAPIKey(ctx, key); err != nil {
+		return err
+	}
+	fmt.Printf("id:     %s\nuser:   %s (%s)\nname:   %s\nscopes: %s\nprefix: %s\ntoken:  %s\n\nStore the token now: it cannot be retrieved later.\n",
+		key.ID, user.Username, user.ID, key.Name, *scopesRaw, key.Prefix, token)
+	return nil
+}
+
+func cmdCreateUser(args []string) error {
+	fs := flags("create-user")
+	username := fs.String("username", "", "unique username (3-32 chars, required)")
+	email := fs.String("email", "", "optional email address")
+	password := fs.String("password", "", "optional password (empty creates a machine account)")
+	admin := fs.Bool("admin", false, "grant administrator role")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -192,12 +259,195 @@ func cmdCreateKey(args []string) error {
 		return err
 	}
 	defer closeFn()
-	if err := e.repo.CreateAPIKey(ctx, key); err != nil {
+	svc, err := accountService(e)
+	if err != nil {
 		return err
 	}
-	fmt.Printf("id:     %s\nname:   %s\nscopes: %s\nprefix: %s\ntoken:  %s\n\nStore the token now: it cannot be retrieved later.\n",
-		key.ID, key.Name, *scopesRaw, key.Prefix, token)
+	user, err := svc.CreateUser(ctx, account.RegisterRequest{
+		Username: *username,
+		Email:    *email,
+		Password: *password,
+	}, *admin)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("id:       %s\nusername: %s\nadmin:    %v\nstatus:   %s\n", user.ID, user.Username, user.IsAdmin, user.Status)
 	return nil
+}
+
+func cmdListUsers(args []string) error {
+	fs := flags("list-users")
+	limit := fs.Int("limit", 100, "maximum users to show")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	e, closeFn, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	users, err := e.repo.ListUsers(ctx, *limit)
+	if err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "ID\tUSERNAME\tEMAIL\tADMIN\tSTATUS\tCREATED\tLAST_LOGIN")
+	for _, u := range users {
+		email := "-"
+		if u.Email != nil {
+			email = *u.Email
+		}
+		last := "-"
+		if u.LastLoginAt != nil {
+			last = u.LastLoginAt.Format(time.RFC3339)
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%s\t%s\t%s\n",
+			u.ID, u.Username, email, u.IsAdmin, u.Status, u.CreatedAt.Format(time.RFC3339), last)
+	}
+	return tw.Flush()
+}
+
+func cmdResetPassword(args []string) error {
+	fs := flags("reset-password")
+	userRef := fs.String("user", "", "user id or username (required)")
+	password := fs.String("password", "", "new password (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *userRef == "" || *password == "" {
+		return errors.New("-user and -password are required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	e, closeFn, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	user, err := resolveUser(ctx, e.repo, *userRef)
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return fmt.Errorf("user %q not found", *userRef)
+	}
+	svc, err := accountService(e)
+	if err != nil {
+		return err
+	}
+	if err := svc.SetPassword(ctx, user.ID, *password); err != nil {
+		return err
+	}
+	fmt.Println("password updated; all sessions revoked")
+	return nil
+}
+
+func cmdSetUserStatus(args []string) error {
+	fs := flags("set-user-status")
+	userRef := fs.String("user", "", "user id or username (required)")
+	status := fs.String("status", "", "active or disabled (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	e, closeFn, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	user, err := resolveUser(ctx, e.repo, *userRef)
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return fmt.Errorf("user %q not found", *userRef)
+	}
+	svc, err := accountService(e)
+	if err != nil {
+		return err
+	}
+	admin := auth.Principal{IsAdmin: true, Scopes: map[auth.Scope]bool{auth.ScopeAdmin: true}}
+	st := domain.UserStatus(*status)
+	updated, err := svc.UpdateUser(ctx, admin, user.ID, account.UpdateUserParams{Status: &st})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("user %s status=%s\n", updated.Username, updated.Status)
+	return nil
+}
+
+func cmdSetAdmin(args []string) error {
+	fs := flags("set-admin")
+	userRef := fs.String("user", "", "user id or username (required)")
+	adminFlag := fs.Bool("admin", true, "grant (true) or revoke (false) administrator role")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	e, closeFn, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	user, err := resolveUser(ctx, e.repo, *userRef)
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return fmt.Errorf("user %q not found", *userRef)
+	}
+	svc, err := accountService(e)
+	if err != nil {
+		return err
+	}
+	admin := auth.Principal{IsAdmin: true, Scopes: map[auth.Scope]bool{auth.ScopeAdmin: true}}
+	updated, err := svc.UpdateUser(ctx, admin, user.ID, account.UpdateUserParams{IsAdmin: adminFlag})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("user %s is_admin=%v\n", updated.Username, updated.IsAdmin)
+	return nil
+}
+
+// resolveUser resolves a user reference by UUID or username/email. A nil user
+// with nil error means the reference was empty.
+func resolveUser(ctx context.Context, repo *postgres.Store, ref string) (*domain.User, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, nil
+	}
+	if id, err := uuid.Parse(ref); err == nil {
+		user, err := repo.GetUser(ctx, id)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		return &user, nil
+	}
+	user, _, err := repo.FindUserByLogin(ctx, ref)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &user, nil
+}
+
+func accountService(e *env) (*account.Service, error) {
+	return account.New(account.Options{
+		Repository:          e.repo,
+		Logger:              e.log,
+		SessionTTL:          e.cfg.Auth.SessionTTL,
+		BcryptCost:          e.cfg.Auth.BcryptCost,
+		RegistrationEnabled: true,
+	})
 }
 
 func cmdListKeys(args []string) error {
@@ -217,13 +467,14 @@ func cmdListKeys(args []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "ID\tNAME\tPREFIX\tSCOPES\tCREATED\tSTATUS")
+	_, _ = fmt.Fprintln(tw, "ID\tUSER\tNAME\tPREFIX\tSCOPES\tCREATED\tSTATUS")
 	for _, k := range keys {
 		status := "active"
 		if k.RevokedAt != nil {
 			status = "revoked"
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%s\t%s\n", k.ID, k.Name, k.Prefix, k.Scopes, k.CreatedAt.Format(time.RFC3339), status)
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\t%s\t%s\n",
+			k.ID, k.Username, k.Name, k.Prefix, k.Scopes, k.CreatedAt.Format(time.RFC3339), status)
 	}
 	return tw.Flush()
 }
@@ -331,6 +582,7 @@ func cmdAudit(args []string) error {
 	limit := fs.Int("limit", 100, "maximum events to show (1-1000)")
 	action := fs.String("action", "", "filter by action (e.g. file.delete)")
 	keyID := fs.String("key", "", "filter by actor key id")
+	userID := fs.String("user", "", "filter by actor user id")
 	fileID := fs.String("file", "", "filter by file id")
 	hashHex := fs.String("hash", "", "filter by content hash (64 hex chars)")
 	since := fs.String("since", "", "lower time bound: RFC3339 or relative duration (e.g. 24h)")
@@ -366,6 +618,13 @@ func cmdAudit(args []string) error {
 		}
 		query.ActorKeyID = id
 	}
+	if *userID != "" {
+		id, err := uuid.Parse(*userID)
+		if err != nil {
+			return fmt.Errorf("invalid -user: %w", err)
+		}
+		query.ActorUserID = id
+	}
 	if *fileID != "" {
 		id, err := uuid.Parse(*fileID)
 		if err != nil {
@@ -396,11 +655,15 @@ func cmdAudit(args []string) error {
 		return writeAuditCSV(events)
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "TIME\tACTION\tOUTCOME\tACTOR\tFILE\tSIZE\tHASH\tREQUEST_ID\tREMOTE")
+	_, _ = fmt.Fprintln(tw, "TIME\tACTION\tOUTCOME\tACTOR_USER\tACTOR_KEY\tFILE\tSIZE\tHASH\tREQUEST_ID\tREMOTE")
 	for _, ev := range events {
-		actor := ev.ActorKeyID.String()
+		actorUser := ev.ActorUserID.String()
+		if ev.ActorUserID == uuid.Nil {
+			actorUser = "system"
+		}
+		actorKey := ev.ActorKeyID.String()
 		if ev.ActorKeyID == uuid.Nil {
-			actor = "system"
+			actorKey = "-"
 		}
 		fileID := ev.FileID.String()
 		if ev.FileID == uuid.Nil {
@@ -410,8 +673,8 @@ func cmdAudit(args []string) error {
 		if ev.Hash != nil {
 			hash = blob.HashHex(*ev.Hash)
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
-			ev.CreatedAt.UTC().Format(time.RFC3339), ev.Action, ev.Outcome, actor, fileID,
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+			ev.CreatedAt.UTC().Format(time.RFC3339), ev.Action, ev.Outcome, actorUser, actorKey, fileID,
 			ev.Size, hash, ev.RequestID, ev.RemoteAddr)
 	}
 	return tw.Flush()
@@ -419,7 +682,7 @@ func cmdAudit(args []string) error {
 
 func writeAuditCSV(events []domain.AuditEvent) error {
 	w := csv.NewWriter(os.Stdout)
-	header := []string{"time", "action", "outcome", "actor_key_id", "file_id", "size_bytes", "hash", "request_id", "remote_addr"}
+	header := []string{"time", "action", "outcome", "actor_user_id", "actor_key_id", "file_id", "size_bytes", "hash", "request_id", "remote_addr"}
 	if err := w.Write(header); err != nil {
 		return err
 	}
@@ -430,7 +693,7 @@ func writeAuditCSV(events []domain.AuditEvent) error {
 		}
 		row := []string{
 			ev.CreatedAt.UTC().Format(time.RFC3339Nano), ev.Action, ev.Outcome,
-			ev.ActorKeyID.String(), ev.FileID.String(), strconv.FormatInt(ev.Size, 10),
+			ev.ActorUserID.String(), ev.ActorKeyID.String(), ev.FileID.String(), strconv.FormatInt(ev.Size, 10),
 			hash, ev.RequestID, ev.RemoteAddr,
 		}
 		if err := w.Write(row); err != nil {

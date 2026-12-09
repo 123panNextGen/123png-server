@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/123panNextGen/123png-server/internal/domain"
 )
 
 func TestGenerateToken(t *testing.T) {
@@ -195,5 +197,111 @@ func TestCachedStoreDisabled(t *testing.T) {
 	}
 	if inner.calls != 3 {
 		t.Fatalf("calls = %d, want 3", inner.calls)
+	}
+}
+
+type fakeSessionStore struct {
+	session domain.Session
+	user    domain.User
+	err     error
+}
+
+func (f *fakeSessionStore) FindSessionByHash(context.Context, [32]byte) (domain.Session, domain.User, error) {
+	return f.session, f.user, f.err
+}
+
+func TestResolverAPIKey(t *testing.T) {
+	t.Parallel()
+	userID := uuid.New()
+	keyID := uuid.New()
+	token, h, _, err := GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := &fakeStore{keys: map[[32]byte]Key{h: {
+		ID: keyID, UserID: userID, Username: "alice", IsAdmin: true,
+		UserStatus: domain.UserActive, Name: "cli", Hash: h, Scopes: []Scope{ScopeRead},
+	}}}
+	r := &Resolver{Keys: keys, Sessions: &fakeSessionStore{}}
+	p, err2 := r.Authenticate(context.Background(), token)
+	if err2 != nil {
+		t.Fatalf("Authenticate: %v", err2)
+	}
+	if p.UserID != userID || p.KeyID != keyID || p.Username != "alice" || !p.IsAdmin || p.AuthMethod != "api_key" {
+		t.Fatalf("principal = %+v", p)
+	}
+	if !p.Has(ScopeRead) || p.Has(ScopeWrite) {
+		t.Fatalf("scopes = %+v", p.Scopes)
+	}
+
+	// Disabled users are rejected even with a valid key.
+	keys.keys[h] = func() Key {
+		k := keys.keys[h]
+		k.UserStatus = domain.UserDisabled
+		return k
+	}()
+	if _, err := r.Authenticate(context.Background(), token); !errors.Is(err, ErrKeyRevoked) {
+		t.Fatalf("expected ErrKeyRevoked, got %v", err)
+	}
+}
+
+func TestResolverSession(t *testing.T) {
+	t.Parallel()
+	token, hash, _, err := GenerateSessionToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID := uuid.New()
+	now := time.Now()
+	sessions := &fakeSessionStore{
+		session: domain.Session{ID: uuid.New(), UserID: userID, TokenHash: hash, CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
+		user:    domain.User{ID: userID, Username: "bob", Status: domain.UserActive},
+	}
+	r := &Resolver{Sessions: sessions, Now: func() time.Time { return now }}
+	p, err := r.Authenticate(context.Background(), token)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	if p.SessionID != sessions.session.ID || p.UserID != userID || p.AuthMethod != "session" {
+		t.Fatalf("principal = %+v", p)
+	}
+	if !p.Has(ScopeRead) || !p.Has(ScopeWrite) || p.Has(ScopeAdmin) {
+		t.Fatalf("session scopes = %+v", p.Scopes)
+	}
+
+	// Admin sessions imply the admin scope.
+	sessions.user.IsAdmin = true
+	p, err = r.Authenticate(context.Background(), token)
+	if err != nil || !p.Has(ScopeAdmin) {
+		t.Fatalf("admin session = %+v, %v", p, err)
+	}
+
+	// Expired sessions are rejected.
+	sessions.session.ExpiresAt = now.Add(-time.Second)
+	if _, err := r.Authenticate(context.Background(), token); !errors.Is(err, ErrSessionInvalid) {
+		t.Fatalf("expected ErrSessionInvalid, got %v", err)
+	}
+	// Revoked sessions are rejected.
+	sessions.session.ExpiresAt = now.Add(time.Hour)
+	revoked := now
+	sessions.session.RevokedAt = &revoked
+	if _, err := r.Authenticate(context.Background(), token); !errors.Is(err, ErrSessionInvalid) {
+		t.Fatalf("expected ErrSessionInvalid, got %v", err)
+	}
+	// Disabled users are rejected.
+	sessions.session.RevokedAt = nil
+	sessions.user.Status = domain.UserDisabled
+	if _, err := r.Authenticate(context.Background(), token); !errors.Is(err, ErrSessionInvalid) {
+		t.Fatalf("expected ErrSessionInvalid for disabled user, got %v", err)
+	}
+}
+
+func TestResolverRejectsUnknownTokens(t *testing.T) {
+	t.Parallel()
+	r := &Resolver{Keys: &fakeStore{keys: map[[32]byte]Key{}}, Sessions: &fakeSessionStore{}}
+	for _, token := range []string{"", "garbage", "pnk_short", "ses_short"} {
+		if _, err := r.Authenticate(context.Background(), token); !errors.Is(err, ErrKeyNotFound) {
+			t.Errorf("token %q error = %v, want ErrKeyNotFound", token, err)
+		}
 	}
 }

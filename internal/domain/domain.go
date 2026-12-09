@@ -96,6 +96,12 @@ const (
 	ActionShareCreate   = "share.create"
 	ActionShareRevoke   = "share.revoke"
 	ActionShareDownload = "share.download"
+	ActionUserRegister  = "user.register"
+	ActionUserLogin     = "user.login"
+	ActionUserLogout    = "user.logout"
+	ActionUserStatus    = "user.status"
+	ActionKeyCreate     = "key.create"
+	ActionKeyRevoke     = "key.revoke"
 )
 
 // Share is a signed public link to a file. Only the hash of the bearer token
@@ -129,29 +135,72 @@ func (s Share) Active(now time.Time) bool {
 	return true
 }
 
+// UserStatus controls whether a user can authenticate.
+type UserStatus string
+
+// Supported user statuses.
+const (
+	UserActive   UserStatus = "active"
+	UserDisabled UserStatus = "disabled"
+)
+
+// Valid reports whether s is a supported status.
+func (s UserStatus) Valid() bool { return s == UserActive || s == UserDisabled }
+
+// User is an account. PasswordHash is never exposed by the API.
+type User struct {
+	ID          uuid.UUID
+	Username    string
+	Email       *string
+	IsAdmin     bool
+	Status      UserStatus
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+	LastLoginAt *time.Time
+}
+
+// Session is a login session. Only the token hash is persisted.
+type Session struct {
+	ID          uuid.UUID
+	UserID      uuid.UUID
+	TokenPrefix string
+	TokenHash   [32]byte
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
+	LastSeenAt  *time.Time
+	RevokedAt   *time.Time
+}
+
+// Active reports whether the session may be used at now.
+func (s Session) Active(now time.Time) bool {
+	return s.RevokedAt == nil && now.Before(s.ExpiresAt)
+}
+
 // AuditEvent is an append-only security/operations record.
 type AuditEvent struct {
-	ID         int64
-	ActorKeyID uuid.UUID // uuid.Nil for system actions
-	Action     string
-	Outcome    string
-	FileID     uuid.UUID // uuid.Nil when not applicable
-	Hash       *[32]byte
-	Size       int64
-	RequestID  string
-	RemoteAddr string
-	CreatedAt  time.Time
+	ID          int64
+	ActorKeyID  uuid.UUID // uuid.Nil for sessions/system actions
+	ActorUserID uuid.UUID // uuid.Nil for legacy/system actions
+	Action      string
+	Outcome     string
+	FileID      uuid.UUID // uuid.Nil when not applicable
+	Hash        *[32]byte
+	Size        int64
+	RequestID   string
+	RemoteAddr  string
+	CreatedAt   time.Time
 }
 
 // AuditQuery filters audit event listings. Zero values mean "no filter".
 type AuditQuery struct {
-	Limit      int
-	After      *time.Time // inclusive lower bound on created_at
-	Before     *time.Time // exclusive upper bound on created_at
-	Action     string
-	ActorKeyID uuid.UUID
-	FileID     uuid.UUID
-	Hash       *[32]byte
+	Limit       int
+	After       *time.Time // inclusive lower bound on created_at
+	Before      *time.Time // exclusive upper bound on created_at
+	Action      string
+	ActorKeyID  uuid.UUID
+	ActorUserID uuid.UUID
+	FileID      uuid.UUID
+	Hash        *[32]byte
 }
 
 // EncodeCursor serialises a keyset pagination position.

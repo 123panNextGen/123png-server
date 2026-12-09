@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/123panNextGen/123png-server/internal/domain"
 )
 
 // Scope authorises a class of operations.
@@ -57,12 +59,21 @@ func ParseScopes(s string) ([]Scope, error) {
 	return out, nil
 }
 
-// Principal identifies the caller of a request.
+// Principal identifies the caller of a request. API key requests carry KeyID,
+// session requests carry SessionID; both carry UserID.
 type Principal struct {
-	KeyID  uuid.UUID
-	Name   string
-	Scopes map[Scope]bool
+	UserID     uuid.UUID
+	Username   string
+	IsAdmin    bool
+	KeyID      uuid.UUID
+	SessionID  uuid.UUID
+	Name       string
+	AuthMethod string // "api_key" or "session"
+	Scopes     map[Scope]bool
 }
+
+// OwnerID is the user that owns resources created by this principal.
+func (p Principal) OwnerID() uuid.UUID { return p.UserID }
 
 // Has reports whether the principal holds the given scope. ScopeAdmin implies
 // every other scope.
@@ -75,13 +86,17 @@ func (p Principal) Has(s Scope) bool {
 
 // Key is an API key record.
 type Key struct {
-	ID        uuid.UUID
-	Name      string
-	Hash      [32]byte
-	Prefix    string
-	Scopes    []Scope
-	CreatedAt time.Time
-	RevokedAt *time.Time
+	ID         uuid.UUID
+	UserID     uuid.UUID
+	Username   string
+	IsAdmin    bool
+	UserStatus domain.UserStatus
+	Name       string
+	Hash       [32]byte
+	Prefix     string
+	Scopes     []Scope
+	CreatedAt  time.Time
+	RevokedAt  *time.Time
 }
 
 // Principal converts a key record into a principal.
@@ -90,18 +105,39 @@ func (k Key) Principal() Principal {
 	for _, s := range k.Scopes {
 		scopes[s] = true
 	}
-	return Principal{KeyID: k.ID, Name: k.Name, Scopes: scopes}
+	return Principal{
+		UserID:     k.UserID,
+		Username:   k.Username,
+		IsAdmin:    k.IsAdmin,
+		KeyID:      k.ID,
+		Name:       k.Name,
+		AuthMethod: "api_key",
+		Scopes:     scopes,
+	}
 }
 
 // Errors returned by key stores.
 var (
-	ErrKeyNotFound = errors.New("api key not found")
-	ErrKeyRevoked  = errors.New("api key revoked")
+	ErrKeyNotFound     = errors.New("api key not found")
+	ErrKeyRevoked      = errors.New("api key revoked")
+	ErrSessionInvalid  = errors.New("session invalid")
+	ErrSessionNotFound = errors.New("session not found")
 )
 
 // Store looks up API keys by their hash.
 type Store interface {
 	FindAPIKey(ctx context.Context, hash [32]byte) (Key, error)
+}
+
+// SessionStore resolves login sessions and their users.
+type SessionStore interface {
+	FindSessionByHash(ctx context.Context, hash [32]byte) (domain.Session, domain.User, error)
+}
+
+// Authenticator resolves an opaque token to a principal. It accepts both API
+// keys and login session tokens.
+type Authenticator interface {
+	Authenticate(ctx context.Context, token string) (Principal, error)
 }
 
 // Token prefixes for generated secrets.
@@ -110,6 +146,8 @@ const (
 	TokenPrefix = "pnk_"
 	// ShareTokenPrefix is prepended to public share tokens.
 	ShareTokenPrefix = "shr_"
+	// SessionPrefix is prepended to login session tokens.
+	SessionPrefix = "ses_"
 )
 
 // tokenBytes is the amount of entropy in a token (256 bits).
@@ -125,6 +163,17 @@ func GenerateToken() (token string, hash [32]byte, prefix string, err error) {
 // display prefix.
 func GenerateShareToken() (token string, hash [32]byte, prefix string, err error) {
 	return GenerateTokenWithPrefix(ShareTokenPrefix)
+}
+
+// GenerateSessionToken returns a new login session token, its SHA-256 hash and
+// a display prefix.
+func GenerateSessionToken() (token string, hash [32]byte, prefix string, err error) {
+	return GenerateTokenWithPrefix(SessionPrefix)
+}
+
+// ValidSessionTokenShape performs a cheap syntactic check on a session token.
+func ValidSessionTokenShape(token string) bool {
+	return ValidTokenShapeWithPrefix(token, SessionPrefix)
 }
 
 // GenerateTokenWithPrefix generates a token with the given prefix.
@@ -248,6 +297,13 @@ func (c *CachedStore) FindAPIKey(ctx context.Context, hash [32]byte) (Key, error
 func (c *CachedStore) Invalidate(hash [32]byte) {
 	c.mu.Lock()
 	delete(c.items, hash)
+	c.mu.Unlock()
+}
+
+// InvalidateAll clears the cache (for example after disabling a user).
+func (c *CachedStore) InvalidateAll() {
+	c.mu.Lock()
+	c.items = make(map[[32]byte]cacheEntry)
 	c.mu.Unlock()
 }
 

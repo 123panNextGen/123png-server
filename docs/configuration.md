@@ -70,8 +70,8 @@
 | --- | --- | --- |
 | `AUTH_CACHE_TTL` | `30s` | Key 查询缓存 TTL；`0` 禁用缓存 |
 | `AUTH_CACHE_NEGATIVE_TTL` | `5s` | 未找到 Key 的负缓存 TTL（降低暴力尝试对 DB 的压力） |
-| `AUTH_RATE_LIMIT_RPS` | `50` | 每 Key 每秒令牌数；`0` 禁用限流 |
-| `AUTH_RATE_LIMIT_BURST` | `100` | 每 Key 突发容量；限流开启时必须 > 0 |
+| `AUTH_RATE_LIMIT_RPS` | `50` | 每用户每秒令牌数；`0` 禁用限流 |
+| `AUTH_RATE_LIMIT_BURST` | `100` | 每用户突发容量；限流开启时必须 > 0 |
 
 > 吊销 Key 后最长需 `AUTH_CACHE_TTL` 才生效（缓存）。需要立即生效时重启服务或等待 TTL 自然过期。
 

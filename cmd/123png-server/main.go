@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/123panNextGen/123png-server/internal/account"
 	"github.com/123panNextGen/123png-server/internal/api"
 	"github.com/123panNextGen/123png-server/internal/auth"
 	"github.com/123panNextGen/123png-server/internal/config"
@@ -101,6 +102,20 @@ func run() error {
 	}
 
 	keys := auth.NewCachedStore(repo, cfg.Auth.CacheTTL, cfg.Auth.NegativeTTL)
+	authenticator := &auth.Resolver{Keys: keys, Sessions: repo}
+	accounts, err := account.New(account.Options{
+		Repository:          repo,
+		Logger:              logger,
+		Metrics:             registry,
+		SessionTTL:          cfg.Auth.SessionTTL,
+		BcryptCost:          cfg.Auth.BcryptCost,
+		RegistrationEnabled: cfg.Auth.RegistrationEnabled,
+		InvalidateKey:       keys.Invalidate,
+		InvalidateAllKeys:   keys.InvalidateAll,
+	})
+	if err != nil {
+		return fmt.Errorf("init account service: %w", err)
+	}
 	limiter := ratelimit.New(cfg.Auth.RateLimitRPS, cfg.Auth.RateLimitBurst)
 	go func() {
 		defer func() {
@@ -113,7 +128,8 @@ func run() error {
 
 	apiServer, err := api.New(api.Options{
 		Service:        svc,
-		Keys:           keys,
+		Accounts:       accounts,
+		Auth:           authenticator,
 		Logger:         logger,
 		Metrics:        registry,
 		RateLimiter:    limiter,
