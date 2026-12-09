@@ -174,6 +174,7 @@ scripts/              # 容器入口、smoke、备份/恢复
 - [架构与请求流程](docs/architecture.md)
 - [存储与去重设计](docs/storage.md)
 - [HTTP API（含分享链接）](docs/api.md)
+- [OpenAPI 3 规范](docs/openapi.yaml)
 - [配置参考](docs/configuration.md)
 - [运维手册（含备份/恢复）](docs/operations.md)
 - [CI/CD](docs/ci-cd.md)

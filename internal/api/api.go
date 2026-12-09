@@ -69,6 +69,7 @@ type Server struct {
 	version        version.Info
 	ready          func(ctx context.Context) error
 	handler        http.Handler
+	patterns       []string
 }
 
 // New builds the API server and its handler chain.
@@ -101,28 +102,34 @@ func New(opts Options) (*Server, error) {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", s.handleHealth)
-	mux.HandleFunc("GET /readyz", s.handleReady)
-	if s.metricsEnabled {
-		mux.HandleFunc("GET /metrics", s.handleMetrics)
+	patterns := make([]string, 0, 20)
+	register := func(pattern string, handler http.HandlerFunc) {
+		mux.HandleFunc(pattern, handler)
+		patterns = append(patterns, pattern)
 	}
-	mux.HandleFunc("GET /api/v1/whoami", s.require(auth.ScopeRead, s.handleWhoami))
-	mux.HandleFunc("POST /api/v1/files", s.require(auth.ScopeWrite, s.handleUpload))
-	mux.HandleFunc("POST /api/v1/files/instant", s.require(auth.ScopeWrite, s.handleInstantUpload))
-	mux.HandleFunc("POST /api/v1/files/batch-delete", s.require(auth.ScopeWrite, s.handleBatchDelete))
-	mux.HandleFunc("POST /api/v1/files/batch-restore", s.require(auth.ScopeWrite, s.handleBatchRestore))
-	mux.HandleFunc("GET /api/v1/files", s.require(auth.ScopeRead, s.handleList))
-	mux.HandleFunc("POST /api/v1/files/{id}/shares", s.require(auth.ScopeWrite, s.handleCreateShare))
-	mux.HandleFunc("GET /api/v1/shares", s.require(auth.ScopeRead, s.handleListShares))
-	mux.HandleFunc("DELETE /api/v1/shares/{id}", s.require(auth.ScopeWrite, s.handleRevokeShare))
-	mux.HandleFunc("GET /api/v1/shares/{token}/content", s.handleSharedDownload)
-	mux.HandleFunc("GET /api/v1/blobs/{hash}", s.require(auth.ScopeRead, s.handleByHash))
-	mux.HandleFunc("GET /api/v1/files/{id}", s.require(auth.ScopeRead, s.handleGet))
-	mux.HandleFunc("POST /api/v1/files/{id}/restore", s.require(auth.ScopeWrite, s.handleRestore))
-	mux.HandleFunc("GET /api/v1/files/{id}/content", s.require(auth.ScopeRead, s.handleDownload))
-	mux.HandleFunc("DELETE /api/v1/files/{id}", s.require(auth.ScopeWrite, s.handleDelete))
-	mux.HandleFunc("/", s.handleNotFound)
+	register("GET /healthz", s.handleHealth)
+	register("GET /readyz", s.handleReady)
+	if s.metricsEnabled {
+		register("GET /metrics", s.handleMetrics)
+	}
+	register("GET /api/v1/whoami", s.require(auth.ScopeRead, s.handleWhoami))
+	register("POST /api/v1/files", s.require(auth.ScopeWrite, s.handleUpload))
+	register("POST /api/v1/files/instant", s.require(auth.ScopeWrite, s.handleInstantUpload))
+	register("POST /api/v1/files/batch-delete", s.require(auth.ScopeWrite, s.handleBatchDelete))
+	register("POST /api/v1/files/batch-restore", s.require(auth.ScopeWrite, s.handleBatchRestore))
+	register("GET /api/v1/files", s.require(auth.ScopeRead, s.handleList))
+	register("POST /api/v1/files/{id}/shares", s.require(auth.ScopeWrite, s.handleCreateShare))
+	register("GET /api/v1/shares", s.require(auth.ScopeRead, s.handleListShares))
+	register("DELETE /api/v1/shares/{id}", s.require(auth.ScopeWrite, s.handleRevokeShare))
+	register("GET /api/v1/shares/{token}/content", s.handleSharedDownload)
+	register("GET /api/v1/blobs/{hash}", s.require(auth.ScopeRead, s.handleByHash))
+	register("GET /api/v1/files/{id}", s.require(auth.ScopeRead, s.handleGet))
+	register("POST /api/v1/files/{id}/restore", s.require(auth.ScopeWrite, s.handleRestore))
+	register("GET /api/v1/files/{id}/content", s.require(auth.ScopeRead, s.handleDownload))
+	register("DELETE /api/v1/files/{id}", s.require(auth.ScopeWrite, s.handleDelete))
+	register("/", s.handleNotFound)
 
+	s.patterns = patterns
 	s.handler = httpserver.Chain(
 		mux,
 		httpserver.RequestID(),
