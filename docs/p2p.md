@@ -151,7 +151,7 @@ X-123png-Chunk-SHA256: <该分片 SHA-256>
 
 - 下载先写 `<destination>.p2p-part`，状态写入 `<destination>.p2p.json`（bitfield + manifest ETag）。
 - 已完成分片重启后跳过；最终整文件 SHA-256 校验通过后原子 `rename` 到目标。
-- 无 peer、peer 超时、票据过期、响应损坏、AES-GCM 认证失败时，按分片回退服务器 `Range` 下载。
+- 无 peer、peer 超时、票据过期且无法刷新、响应损坏、AES-GCM 认证失败时，按分片回退服务器 `Range` 下载。文件下载会在票据临近过期/401 时先刷新 manifest 与票据。
 - 失败不会产生可见的半文件；损坏的临时文件会保留供重试，最终校验失败则删除。
 
 ## 安全设计
@@ -211,5 +211,5 @@ python3 -c 'import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).rst
 - 公共分享 P2P 默认关闭；启用后下载计数语义为“manifest 发放时计数”。
 - peer 广告/票据不持久化；peer 重启后重新注册缓存哈希。
 - 过期 peer 行在 24 小时宽限期后由启动清理/GC 删除；`admin gc` 输出 `p2p_peers_deleted`。
-- 下载过程中票据过期（默认 10 分钟）会导致回退服务器；超大文件可增大 `P2P_TICKET_TTL`（≤1h）或分段重取 manifest。
-- 暂未实现 peer 缓存容量淘汰、带宽限制、UPnP、STUN/TURN/WebRTC、跨实例 peer 健康评分。
+- 文件下载过程中票据临近过期或 peer 返回 401 时，SDK 会重新获取 manifest 与票据（不重新计算分片）；公共分享不做票据刷新，失败时整包回退，避免按分片重复计数。
+- SDK 已提供 `PeerNode(max_cache_bytes=...)` LRU 缓存上限；带宽限制、UPnP、STUN/TURN/WebRTC、跨实例 peer 健康评分尚未实现。
