@@ -5,6 +5,7 @@
 - Blob 地址 = 明文内容的 SHA-256（32 字节）。
 - 路径：`$STORAGE_DIR/<hex[0:2]>/<hex[2:4]>/<hex[64]>`，两级扇出避免单目录文件过多。
 - 临时文件：`$STORAGE_DIR/tmp/`，与最终目录**同一文件系统**，保证 rename 原子性。
+- 分片暂存：`$STORAGE_DIR/tmp/uploads/<upload-id>/part-N`，每片原子写入；完成时流式读取拼接到 `tmp/spool-*`，不整体载入内存。
 - 权限：目录 `0750`，文件 `0600`（由 `os.CreateTemp` 默认 0600 + umask 决定）。
 
 ## Blob 文件格式
@@ -92,7 +93,8 @@ GC 顺序（单轮）：
 1. **过期回收站**：`deleted_at < now - STORAGE_TRASH_RETENTION` 的文件执行 purge，回收 Blob，审计 outcome=`expired`。
 2. **无引用元数据**：`ref_count = 0` 且早于保护窗口的行，删除行与物理文件。
 3. **孤儿文件**：遍历目录，无数据库行且 mtime 早于保护窗口的物理文件删除。
-4. **审计裁剪**：删除早于 `AUDIT_RETENTION` 的事件（`0` 关闭）。
+4. **过期分片会话**：删除 `expires_at <= now` 的 `upload_sessions` 与对应分片目录。
+5. **审计裁剪**：删除早于 `AUDIT_RETENTION` 的事件（`0` 关闭）。
 
 - **保护窗口** `STORAGE_GC_RETENTION`（默认 1h）：避免与进行中的上传竞争。
 - **启动清理**：删除 `tmp/` 中修改时间超过 24h 的临时文件。
@@ -111,7 +113,7 @@ GC 顺序（单轮）：
 - 逻辑容量 ≈ Σ(唯一内容压缩后大小) + 48B/Blob + 元数据。
 - 实际磁盘 = `stored_bytes` 之和（`admin stats` 可见），通常远小于上传总量（去重 + 压缩）。
 - 索引 `blobs (created_at) WHERE ref_count = 0` 使 GC 扫描代价与“无引用行数”成正比，而非全表。
-- 单文件上限 `MAX_UPLOAD_BYTES`（默认 512MiB）；更大对象需分片上传（TODO）。
+- 单文件上限 `MAX_UPLOAD_BYTES`（默认 512MiB），普通上传与分片上传的总大小都受此约束；分片用于超大文件/弱网下的断点续传，不放大单文件上限。
 
 ## 备份
 

@@ -58,6 +58,9 @@
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `UPLOAD_CONTENT_TYPE_ALLOWLIST` | 空 | 逗号分隔的媒体类型白名单，支持 `text/*`、`image/*`；空表示不限制。未匹配返回 `400` |
+| `UPLOAD_PART_SIZE` | `8388608` | 分片默认大小（1MiB–64MiB）；单次上传最多 10000 片，因此 `MAX_UPLOAD_BYTES` 不能超过 `UPLOAD_PART_SIZE × 10000` |
+| `UPLOAD_SESSION_TTL` | `24h` | 分片上传会话有效期；过期后不能续传/完成，GC 会清理分片 |
+| `UPLOAD_MAX_ACTIVE_SESSIONS` | `20` | 每用户同时活跃的分片会话上限；超出返回 `507`，防止未完成会话耗尽磁盘 |
 | `QUOTA_MAX_BYTES_PER_KEY` | `0` | 每个 Key 的活跃文件明文总字节上限，`0` 不限 |
 | `QUOTA_MAX_FILES_PER_KEY` | `0` | 每个 Key 的活跃文件数上限，`0` 不限 |
 | `QUOTA_MAX_STORAGE_BYTES` | `0` | 全局已存储（压缩后）字节上限，`0` 不限；仅在新 Blob 写入时检查 |
@@ -87,7 +90,8 @@
 ## 调优建议
 
 - **高吞吐小文件**：`AUTH_CACHE_TTL` 保持 30s，`STORAGE_MIN_COMPRESS_BYTES` 调大（如 4096）以减少无效压缩；`DB_MAX_CONNS` 与 PostgreSQL `max_connections` 匹配。
-- **大文件/省空间**：`STORAGE_ZSTD_LEVEL` 3–6；`MAX_UPLOAD_BYTES` 按业务调整；确保 `STORAGE_DIR` 与临时目录同盘且有余量（上传峰值 ≈ 2×单文件大小）。
+- **大文件/省空间**：`STORAGE_ZSTD_LEVEL` 3–6；`MAX_UPLOAD_BYTES` 按业务调整；确保 `STORAGE_DIR` 与临时目录同盘且有余量（上传峰值 ≈ 2×单文件大小）。超大文件优先使用分片上传：临时分片与组装 spool 都在 `STORAGE_DIR/tmp` 下。
+- **分片上传**：`UPLOAD_PART_SIZE` 越大，请求数越少但失败重传成本越高；8–16MiB 适合多数网络。客户端需按返回的 `part_size` 切片。
 - **完整性**：生产建议开启 `STORAGE_VERIFY_INTERVAL=24h` 与 `STORAGE_VERIFY_LIMIT`，并对 `storage_blob_verifications_total{result="failed"}` 告警。
 - **回收站**：按业务合规要求设置 `STORAGE_TRASH_RETENTION`；注意回收站会继续占用磁盘。
 - **稳定性**：保持 `STORAGE_FSYNC=true`；GC 保护窗口 ≥ 最大上传耗时（含慢客户端），否则可能与上传竞态。

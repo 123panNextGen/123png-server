@@ -37,6 +37,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Auth.SessionTTL != 30*24*time.Hour || !cfg.Auth.RegistrationEnabled || cfg.Auth.BcryptCost != 12 {
 		t.Errorf("account auth = %+v", cfg.Auth)
 	}
+	if cfg.Upload.PartSize != 8<<20 || cfg.Upload.SessionTTL != 24*time.Hour || cfg.Upload.MaxActive != 20 {
+		t.Errorf("multipart upload defaults = %+v", cfg.Upload)
+	}
 	if cfg.Log.Level != slog.LevelInfo || cfg.Log.Format != "json" {
 		t.Errorf("log = %+v", cfg.Log)
 	}
@@ -192,6 +195,11 @@ func TestTLSAndAllowlistValidation(t *testing.T) {
 		{"allowlist invalid", map[string]string{"UPLOAD_CONTENT_TYPE_ALLOWLIST": "not-a-type"}, false},
 		{"negative quota", map[string]string{"QUOTA_MAX_STORAGE_BYTES": "-1"}, false},
 		{"zero verify limit", map[string]string{"STORAGE_VERIFY_LIMIT": "0"}, false},
+		{"part too small", map[string]string{"UPLOAD_PART_SIZE": "1024"}, false},
+		{"part too large", map[string]string{"UPLOAD_PART_SIZE": "134217728"}, false},
+		{"zero upload ttl", map[string]string{"UPLOAD_SESSION_TTL": "0s"}, false},
+		{"zero active uploads", map[string]string{"UPLOAD_MAX_ACTIVE_SESSIONS": "0"}, false},
+		{"upload exceeds multipart capacity", map[string]string{"UPLOAD_PART_SIZE": "1048576", "MAX_UPLOAD_BYTES": "11258999068426"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

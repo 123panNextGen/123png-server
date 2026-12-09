@@ -42,6 +42,12 @@ type Service interface {
 	ListShares(ctx context.Context, p auth.Principal, fileID *uuid.UUID, limit int) ([]domain.Share, error)
 	RevokeShare(ctx context.Context, p auth.Principal, id uuid.UUID) (domain.Share, error)
 	DownloadShared(ctx context.Context, token string, consume bool) (service.SharedDownload, error)
+	CreateMultipart(ctx context.Context, req service.CreateMultipartRequest) (domain.UploadSession, error)
+	UploadMultipartPart(ctx context.Context, req service.UploadPartRequest) (domain.UploadPart, error)
+	GetMultipart(ctx context.Context, p auth.Principal, id uuid.UUID) (service.MultipartView, error)
+	ListMultipart(ctx context.Context, p auth.Principal, limit int) ([]domain.UploadSession, error)
+	CompleteMultipart(ctx context.Context, req service.CompleteMultipartRequest) (service.UploadResult, error)
+	AbortMultipart(ctx context.Context, p auth.Principal, id uuid.UUID) error
 }
 
 // AccountService is the user/account use-case interface required by the API.
@@ -142,6 +148,12 @@ func New(opts Options) (*Server, error) {
 		register("GET /metrics", s.handleMetrics)
 	}
 	register("GET /api/v1/whoami", s.require(auth.ScopeRead, s.handleWhoami))
+	register("POST /api/v1/uploads", s.require(auth.ScopeWrite, s.handleCreateUpload))
+	register("GET /api/v1/uploads", s.require(auth.ScopeRead, s.handleListUploads))
+	register("GET /api/v1/uploads/{id}", s.require(auth.ScopeRead, s.handleGetUpload))
+	register("PUT /api/v1/uploads/{id}/parts/{part}", s.require(auth.ScopeWrite, s.handleUploadPart))
+	register("POST /api/v1/uploads/{id}/complete", s.require(auth.ScopeWrite, s.handleCompleteUpload))
+	register("DELETE /api/v1/uploads/{id}", s.require(auth.ScopeWrite, s.handleAbortUpload))
 	register("POST /api/v1/files", s.require(auth.ScopeWrite, s.handleUpload))
 	register("POST /api/v1/files/instant", s.require(auth.ScopeWrite, s.handleInstantUpload))
 	register("POST /api/v1/files/batch-delete", s.require(auth.ScopeWrite, s.handleBatchDelete))
@@ -353,7 +365,7 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFrom(r.Context())
-	limit, err := parseIntQuery(r, "limit", 100)
+	limit, err := parseIntQuery(r)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
 		return
@@ -562,7 +574,7 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListShares(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFrom(r.Context())
-	limit, err := parseIntQuery(r, "limit", 100)
+	limit, err := parseIntQuery(r)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
 		return

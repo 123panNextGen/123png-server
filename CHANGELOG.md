@@ -6,23 +6,27 @@
 
 ### Added
 
+- 分片/断点续传上传：`POST /api/v1/uploads`、分片 PUT、查询/列表、完成、中止；`upload_sessions`/`upload_parts`（迁移 0005）。
+- 分片原子落盘与完成时全量校验（数量/大小/每片 SHA-256/整体 SHA-256/配额），`active → completing → completed` 防并发重复组装。
+- GC 清理过期分片会话与暂存目录；`admin gc` 增加 `uploads_deleted`。
 - 多用户账户体系：注册、用户名/邮箱登录、`ses_` 会话（仅存哈希、TTL/撤销）、bcrypt 密码。
 - 用户级文件/分享/配额隔离；API Key 归属用户，支持自助创建/撤销。
 - 管理员用户管理 API 与 CLI（列出、禁用/启用、授予/撤销管理员、重置密码）。
 - 迁移 `0004_users_sessions.sql`：历史 API Key 自动映射为 legacy 用户，历史数据保持可访问。
 - 鉴权缓存主动失效：撤销 Key、禁用用户、重置密码后立即生效。
-- OpenAPI/smoke/文档覆盖账户流程。
-
-### Changed
-
-- `files.owner_id` / `shares.owner_id` 语义由 API Key 变为用户；同一用户的多个 Key/会话共享资源。
-- `whoami` 返回 `user_id`/`username`/`is_admin`/`auth_method`；权限与配额按用户计算。
 - 签名分享链接（`shr_` 令牌）：过期时间、最大下载次数、撤销、公开 Range 下载、审计；令牌仅存 SHA-256。
 - 迁移 `0003_shares.sql`；分享管理 API 与 smoke 覆盖。
 - 批量恢复接口 `POST /api/v1/files/batch-restore`。
 - `admin audit` 支持时间范围、actor/file/hash 过滤与 CSV 导出。
 - OpenAPI 3 规范 `docs/openapi.yaml`，附带路由/$ref/安全声明契约测试。
 - GC 跨实例 advisory lock 租约；并发 GC 返回 `skipped=true`。
+- OpenAPI/smoke/文档覆盖账户与分片上传流程。
+
+### Changed
+
+- `files.owner_id` / `shares.owner_id` 语义由 API Key 变为用户；同一用户的多个 Key/会话共享资源。
+- `whoami` 返回 `user_id`/`username`/`is_admin`/`auth_method`；权限与配额按用户计算。
+- `admin gc` 输出新增 `uploads_deleted`；上传临时目录新增 `tmp/uploads/`。
 
 ### Planned
 

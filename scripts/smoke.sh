@@ -89,6 +89,37 @@ etag="\"${file_hash}\""
 [ -n "$file_id" ] || fail "upload response has no id"
 grep -qi '^Location: /api/v1/files/' "$upload_headers" || fail "missing Location header"
 
+echo "==> multipart upload"
+payload_size="$(wc -c < "$workdir/payload.bin" | tr -d ' ')"
+mp_body="{\"name\":\"smoke-multipart.bin\",\"content_type\":\"application/octet-stream\",\"size\":${payload_size},\"hash\":\"${sha_before}\"}"
+code="$(curl -sS -o "$workdir/mp-create.json" -w '%{http_code}' \
+  -X POST "$BASE_URL/api/v1/uploads" -H "$AUTH" -H "Content-Type: application/json" \
+  -d "$mp_body")"
+[ "$code" = "201" ] || fail "multipart create returned $code: $(cat "$workdir/mp-create.json")"
+mp_id="$(json_field id < "$workdir/mp-create.json")"
+[ -n "$mp_id" ] || fail "multipart response has no id"
+grep -q '"part_size":' "$workdir/mp-create.json" || fail "multipart response has no part_size"
+code="$(curl -sS -o "$workdir/mp-part.json" -w '%{http_code}' \
+  -X PUT "$BASE_URL/api/v1/uploads/$mp_id/parts/1" \
+  -H "$AUTH" -H "Content-Type: application/octet-stream" \
+  --data-binary "@$workdir/payload.bin")"
+[ "$code" = "200" ] || fail "multipart part returned $code: $(cat "$workdir/mp-part.json")"
+code="$(curl -sS -o "$workdir/mp-status.json" -w '%{http_code}' -H "$AUTH" "$BASE_URL/api/v1/uploads/$mp_id")"
+[ "$code" = "200" ] || fail "multipart status returned $code"
+grep -q "\"uploaded_bytes\":$payload_size" "$workdir/mp-status.json" || fail "multipart status missing bytes"
+code="$(curl -sS -o "$workdir/mp-complete.json" -w '%{http_code}' \
+  -X POST "$BASE_URL/api/v1/uploads/$mp_id/complete" -H "$AUTH")"
+[ "$code" = "201" ] || fail "multipart complete returned $code: $(cat "$workdir/mp-complete.json")"
+mp_file_id="$(json_field id < "$workdir/mp-complete.json")"
+curl -fsS -H "$AUTH" "$BASE_URL/api/v1/files/$mp_file_id/content" -o "$workdir/mp-download.bin"
+mp_sha="$(sha256sum "$workdir/mp-download.bin" | cut -d' ' -f1)"
+[ "$sha_before" = "$mp_sha" ] || fail "multipart checksum mismatch"
+# Completion is idempotent.
+code="$(status_code -X POST -H "$AUTH" "$BASE_URL/api/v1/uploads/$mp_id/complete")"
+[ "$code" = "200" ] || fail "repeat multipart complete returned $code"
+code="$(status_code -X DELETE -H "$AUTH" "$BASE_URL/api/v1/uploads/$mp_id")"
+[ "$code" = "409" ] || fail "aborting completed upload returned $code"
+
 echo "==> deduplication"
 code="$(curl -sS -o "$workdir/upload2.json" -w '%{http_code}' \
   -X POST "$BASE_URL/api/v1/files" \
@@ -150,7 +181,7 @@ code="$(status_code -X POST -H "$AUTH" "$BASE_URL/api/v1/files/$file_id/restore"
 [ "$code" = "200" ] || fail "restore returned $code"
 
 echo "==> purge"
-for id in "$file_id" "$second_id"; do
+for id in "$file_id" "$second_id" "$mp_file_id"; do
   code="$(status_code -X DELETE -H "$AUTH" "$BASE_URL/api/v1/files/$id?purge=true")"
   [ "$code" = "204" ] || fail "purge $id returned $code"
 done

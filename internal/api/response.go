@@ -159,14 +159,14 @@ func parseID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	return id, true
 }
 
-func parseIntQuery(r *http.Request, name string, def int) (int, error) {
-	raw := r.URL.Query().Get(name)
+func parseIntQuery(r *http.Request) (int, error) {
+	raw := r.URL.Query().Get("limit")
 	if raw == "" {
-		return def, nil
+		return 100, nil
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n <= 0 {
-		return 0, fmt.Errorf("%s must be a positive integer", name)
+		return 0, fmt.Errorf("limit must be a positive integer")
 	}
 	return n, nil
 }

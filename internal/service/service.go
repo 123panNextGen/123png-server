@@ -23,6 +23,7 @@ import (
 	"github.com/123panNextGen/123png-server/internal/metrics"
 	"github.com/123panNextGen/123png-server/internal/reqmeta"
 	"github.com/123panNextGen/123png-server/internal/storage/blob"
+	partstore "github.com/123panNextGen/123png-server/internal/storage/upload"
 )
 
 // Defaults for batch operations.
@@ -61,6 +62,18 @@ type Repository interface {
 	GetShareByTokenHash(ctx context.Context, hash [32]byte) (domain.Share, domain.File, error)
 	ConsumeShareDownload(ctx context.Context, id uuid.UUID, now time.Time) (bool, error)
 	TryGCLease(ctx context.Context) (release func(), ok bool, err error)
+	CreateUploadSession(ctx context.Context, up domain.UploadSession) error
+	GetUploadSession(ctx context.Context, id uuid.UUID) (domain.UploadSession, error)
+	ListUploadSessions(ctx context.Context, owner uuid.UUID, limit int) ([]domain.UploadSession, error)
+	CountActiveUploadSessions(ctx context.Context, owner uuid.UUID, now time.Time) (int64, error)
+	ListUploadParts(ctx context.Context, uploadID uuid.UUID) ([]domain.UploadPart, error)
+	PutUploadPart(ctx context.Context, part domain.UploadPart, now time.Time) (bool, error)
+	ClaimUploadSession(ctx context.Context, id uuid.UUID) (bool, error)
+	ReleaseUploadSession(ctx context.Context, id uuid.UUID) error
+	CompleteUploadSession(ctx context.Context, id uuid.UUID, now time.Time) (bool, error)
+	AbortUploadSession(ctx context.Context, id uuid.UUID, now time.Time) (bool, error)
+	ListExpiredUploadSessions(ctx context.Context, cutoff time.Time, limit int) ([]domain.UploadSession, error)
+	DeleteUploadSession(ctx context.Context, id uuid.UUID) error
 }
 
 // Spooler creates temporary files on the blob store filesystem.
@@ -68,16 +81,35 @@ type Spooler interface {
 	NewSpool(ctx context.Context) (*os.File, error)
 }
 
+// PartStore stages multipart chunks on the blob filesystem.
+type PartStore interface {
+	PutPart(ctx context.Context, uploadID uuid.UUID, number int, src io.Reader, limit int64) (partstore.Part, error)
+	OpenPart(ctx context.Context, uploadID uuid.UUID, number int) (io.ReadCloser, error)
+	RemovePart(ctx context.Context, uploadID uuid.UUID, number int) error
+	RemoveUpload(ctx context.Context, uploadID uuid.UUID) error
+}
+
+// Multipart upload bounds. They mirror the API contract and config validation.
+const (
+	MinUploadPartSize = 1 << 20
+	MaxUploadPartSize = 64 << 20
+	MaxUploadParts    = 10000
+)
+
 // Options configures a Service.
 type Options struct {
-	Repository     Repository
-	Blobs          blob.Store
-	Spooler        Spooler
-	MaxUploadBytes int64
-	Logger         *slog.Logger
-	Metrics        *metrics.Registry
-	Now            func() time.Time
-	NewID          func() uuid.UUID
+	Repository       Repository
+	Blobs            blob.Store
+	Spooler          Spooler
+	Parts            PartStore
+	PartSize         int64
+	UploadTTL        time.Duration
+	MaxActiveUploads int
+	MaxUploadBytes   int64
+	Logger           *slog.Logger
+	Metrics          *metrics.Registry
+	Now              func() time.Time
+	NewID            func() uuid.UUID
 
 	// Quotas are optional; zero means unlimited.
 	QuotaBytesPerKey  int64
@@ -95,14 +127,18 @@ type Options struct {
 
 // Service implements the file use cases.
 type Service struct {
-	repo      Repository
-	blobs     blob.Store
-	spool     Spooler
-	maxUpload int64
-	logger    *slog.Logger
-	metrics   *metrics.Registry
-	now       func() time.Time
-	newID     func() uuid.UUID
+	repo       Repository
+	blobs      blob.Store
+	spool      Spooler
+	parts      PartStore
+	partSize   int64
+	uploadTTL  time.Duration
+	maxUploads int
+	maxUpload  int64
+	logger     *slog.Logger
+	metrics    *metrics.Registry
+	now        func() time.Time
+	newID      func() uuid.UUID
 
 	quotaBytes   int64
 	quotaFiles   int64
@@ -159,6 +195,10 @@ func New(opts Options) (*Service, error) {
 		repo:         opts.Repository,
 		blobs:        opts.Blobs,
 		spool:        opts.Spooler,
+		parts:        opts.Parts,
+		partSize:     opts.PartSize,
+		uploadTTL:    opts.UploadTTL,
+		maxUploads:   opts.MaxActiveUploads,
 		maxUpload:    opts.MaxUploadBytes,
 		logger:       opts.Logger,
 		metrics:      opts.Metrics,
@@ -173,6 +213,15 @@ func New(opts Options) (*Service, error) {
 	}
 	if s.trashTTL <= 0 {
 		s.trashTTL = 7 * 24 * time.Hour
+	}
+	if s.partSize <= 0 {
+		s.partSize = 8 << 20
+	}
+	if s.uploadTTL <= 0 {
+		s.uploadTTL = 24 * time.Hour
+	}
+	if s.maxUploads <= 0 {
+		s.maxUploads = 20
 	}
 	if opts.Metrics != nil {
 		s.uploadNew = opts.Metrics.Counter("storage_uploads_total", "Completed file uploads.", map[string]string{"result": "new_blob"})
@@ -317,7 +366,7 @@ func (s *Service) registerFile(ctx context.Context, p auth.Principal, file domai
 		if getErr != nil {
 			return UploadResult{}, fmt.Errorf("resolve duplicate file: %w", getErr)
 		}
-		if existing.OwnerID != p.UserID {
+		if existing.OwnerID != p.UserID && !p.Has(auth.ScopeAdmin) {
 			return UploadResult{}, fmt.Errorf("%w: file id %s belongs to another owner", domain.ErrConflict, file.ID)
 		}
 		if existing.DeletedAt != nil {
@@ -487,6 +536,466 @@ func (s *Service) checkQuota(ctx context.Context, owner uuid.UUID, deltaFiles, d
 		}
 	}
 	return nil
+}
+
+// CreateMultipartRequest starts a resumable upload.
+type CreateMultipartRequest struct {
+	Principal   auth.Principal
+	Name        string
+	ContentType string
+	// Size is the exact plaintext size and must be known up front.
+	Size int64
+	// Hash optionally declares the expected SHA-256 of the complete content.
+	Hash *[32]byte
+	// PartSize optionally overrides the configured chunk size.
+	PartSize int64
+}
+
+// UploadPartRequest uploads one chunk of a multipart upload.
+type UploadPartRequest struct {
+	Principal  auth.Principal
+	UploadID   uuid.UUID
+	PartNumber int
+	Body       io.Reader
+}
+
+// CompleteMultipartRequest finishes an upload and registers the file.
+type CompleteMultipartRequest struct {
+	Principal auth.Principal
+	UploadID  uuid.UUID
+	// Hash optionally supplies the expected content hash. It must agree with a
+	// hash declared when the session was created.
+	Hash *[32]byte
+}
+
+// MultipartView is a session plus the parts received so far.
+type MultipartView struct {
+	Session       domain.UploadSession
+	Parts         []domain.UploadPart
+	UploadedBytes int64
+}
+
+// CreateMultipart starts a resumable multipart upload.
+func (s *Service) CreateMultipart(ctx context.Context, req CreateMultipartRequest) (domain.UploadSession, error) {
+	if s.parts == nil {
+		return domain.UploadSession{}, errors.New("multipart uploads are not configured")
+	}
+	name, err := ValidateFileName(req.Name)
+	if err != nil {
+		return domain.UploadSession{}, err
+	}
+	contentType, err := s.normalizeAndAuthorizeContentType(req.ContentType)
+	if err != nil {
+		return domain.UploadSession{}, err
+	}
+	if req.Size <= 0 {
+		return domain.UploadSession{}, fmt.Errorf("%w: size must be positive", domain.ErrInvalid)
+	}
+	if req.Size > s.maxUpload {
+		return domain.UploadSession{}, fmt.Errorf("%w: declared size %d exceeds limit %d", domain.ErrTooLarge, req.Size, s.maxUpload)
+	}
+	partSize := req.PartSize
+	if partSize == 0 {
+		partSize = s.partSize
+	}
+	if partSize < MinUploadPartSize || partSize > MaxUploadPartSize {
+		return domain.UploadSession{}, fmt.Errorf("%w: part size must be between %d and %d bytes", domain.ErrInvalid, MinUploadPartSize, MaxUploadPartSize)
+	}
+	parts := (req.Size + partSize - 1) / partSize
+	if parts > MaxUploadParts {
+		return domain.UploadSession{}, fmt.Errorf("%w: upload needs %d parts (max %d); use a larger part size", domain.ErrInvalid, parts, MaxUploadParts)
+	}
+	now := s.now().UTC()
+	active, err := s.repo.CountActiveUploadSessions(ctx, req.Principal.UserID, now)
+	if err != nil {
+		return domain.UploadSession{}, err
+	}
+	if active >= int64(s.maxUploads) {
+		return domain.UploadSession{}, fmt.Errorf("%w: at most %d active upload sessions per user", domain.ErrQuota, s.maxUploads)
+	}
+	fileID := s.newID()
+	session := domain.UploadSession{
+		ID:          s.newID(),
+		OwnerID:     req.Principal.UserID,
+		Name:        name,
+		ContentType: contentType,
+		Size:        req.Size,
+		PartSize:    partSize,
+		Hash:        req.Hash,
+		Status:      domain.UploadActive,
+		FileID:      &fileID,
+		CreatedAt:   now,
+		ExpiresAt:   now.Add(s.uploadTTL),
+	}
+	if err := s.repo.CreateUploadSession(ctx, session); err != nil {
+		return domain.UploadSession{}, err
+	}
+	s.audit(ctx, req.Principal, domain.ActionUploadCreate, "success", nil)
+	s.logger.InfoContext(ctx, "multipart upload created", "upload_id", session.ID, "owner_id", session.OwnerID,
+		"size", session.Size, "part_size", session.PartSize, "parts", session.PartCount())
+	return session, nil
+}
+
+// UploadMultipartPart stores one chunk. Re-uploading a part number is
+// idempotent and replaces the previous chunk.
+func (s *Service) UploadMultipartPart(ctx context.Context, req UploadPartRequest) (domain.UploadPart, error) {
+	if s.parts == nil {
+		return domain.UploadPart{}, errors.New("multipart uploads are not configured")
+	}
+	if req.Body == nil {
+		return domain.UploadPart{}, fmt.Errorf("%w: request body is required", domain.ErrInvalid)
+	}
+	up, err := s.repo.GetUploadSession(ctx, req.UploadID)
+	if err != nil {
+		return domain.UploadPart{}, err
+	}
+	if err := checkUploadAccess(req.Principal, up); err != nil {
+		return domain.UploadPart{}, err
+	}
+	count := up.PartCount()
+	if req.PartNumber < 1 || req.PartNumber > count {
+		return domain.UploadPart{}, fmt.Errorf("%w: part number must be between 1 and %d", domain.ErrInvalid, count)
+	}
+	now := s.now().UTC()
+	if up.Status != domain.UploadActive {
+		return domain.UploadPart{}, fmt.Errorf("%w: upload is %s", domain.ErrConflict, up.Status)
+	}
+	if !now.Before(up.ExpiresAt) {
+		return domain.UploadPart{}, fmt.Errorf("%w: upload session expired", domain.ErrGone)
+	}
+	expectedSize := up.PartSize
+	if req.PartNumber == count {
+		expectedSize = up.Size - int64(count-1)*up.PartSize
+	}
+	part, err := s.parts.PutPart(ctx, up.ID, req.PartNumber, req.Body, expectedSize)
+	if err != nil {
+		if errors.Is(err, partstore.ErrTooLarge) {
+			return domain.UploadPart{}, fmt.Errorf("%w: part exceeds %d bytes", domain.ErrTooLarge, expectedSize)
+		}
+		return domain.UploadPart{}, fmt.Errorf("store upload part: %w", err)
+	}
+	if part.Size != expectedSize {
+		_ = s.parts.RemovePart(ctx, up.ID, req.PartNumber)
+		return domain.UploadPart{}, fmt.Errorf("%w: part %d has %d bytes, expected %d", domain.ErrInvalid, req.PartNumber, part.Size, expectedSize)
+	}
+	meta := domain.UploadPart{
+		UploadID:  up.ID,
+		Number:    req.PartNumber,
+		Size:      part.Size,
+		Hash:      part.Hash,
+		CreatedAt: now,
+	}
+	ok, err := s.repo.PutUploadPart(ctx, meta, now)
+	if err != nil {
+		return domain.UploadPart{}, err
+	}
+	if !ok {
+		return domain.UploadPart{}, fmt.Errorf("%w: upload is no longer active", domain.ErrConflict)
+	}
+	return meta, nil
+}
+
+// GetMultipart returns a session and its received parts. It is used to resume
+// an interrupted upload.
+func (s *Service) GetMultipart(ctx context.Context, p auth.Principal, id uuid.UUID) (MultipartView, error) {
+	up, err := s.repo.GetUploadSession(ctx, id)
+	if err != nil {
+		return MultipartView{}, err
+	}
+	if err := checkUploadAccess(p, up); err != nil {
+		return MultipartView{}, err
+	}
+	parts, err := s.repo.ListUploadParts(ctx, id)
+	if err != nil {
+		return MultipartView{}, err
+	}
+	var received int64
+	for i := range parts {
+		received += parts[i].Size
+	}
+	return MultipartView{Session: up, Parts: parts, UploadedBytes: received}, nil
+}
+
+// ListMultipart lists the caller's active upload sessions.
+func (s *Service) ListMultipart(ctx context.Context, p auth.Principal, limit int) ([]domain.UploadSession, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	return s.repo.ListUploadSessions(ctx, p.UserID, limit)
+}
+
+// AbortMultipart cancels an upload and deletes its staged parts. Aborting an
+// already aborted upload is a no-op.
+func (s *Service) AbortMultipart(ctx context.Context, p auth.Principal, id uuid.UUID) error {
+	if s.parts == nil {
+		return errors.New("multipart uploads are not configured")
+	}
+	up, err := s.repo.GetUploadSession(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := checkUploadAccess(p, up); err != nil {
+		return err
+	}
+	switch up.Status {
+	case domain.UploadAborted:
+		if err := s.parts.RemoveUpload(context.WithoutCancel(ctx), up.ID); err != nil {
+			s.logger.WarnContext(ctx, "remove aborted upload parts failed", "upload_id", up.ID, "error", err)
+		}
+		return nil
+	case domain.UploadCompleted, domain.UploadCompleting:
+		return fmt.Errorf("%w: upload is %s", domain.ErrConflict, up.Status)
+	}
+	ok, err := s.repo.AbortUploadSession(ctx, id, s.now().UTC())
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w: upload is no longer active", domain.ErrConflict)
+	}
+	if err := s.parts.RemoveUpload(context.WithoutCancel(ctx), id); err != nil {
+		s.logger.WarnContext(ctx, "remove upload parts failed", "upload_id", id, "error", err)
+	}
+	s.audit(ctx, p, domain.ActionUploadAbort, "success", nil)
+	return nil
+}
+
+// CompleteMultipart validates all parts, assembles the blob and registers the
+// file. It is idempotent: repeating a completed upload returns the file.
+func (s *Service) CompleteMultipart(ctx context.Context, req CompleteMultipartRequest) (UploadResult, error) {
+	if s.parts == nil {
+		return UploadResult{}, errors.New("multipart uploads are not configured")
+	}
+	up, err := s.repo.GetUploadSession(ctx, req.UploadID)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	if err := checkUploadAccess(req.Principal, up); err != nil {
+		return UploadResult{}, err
+	}
+	if req.Hash != nil && up.Hash != nil && *req.Hash != *up.Hash {
+		return UploadResult{}, fmt.Errorf("%w: hash does not match the session's declared hash", domain.ErrInvalid)
+	}
+	expected := up.Hash
+	if req.Hash != nil {
+		expected = req.Hash
+	}
+	now := s.now().UTC()
+	switch up.Status {
+	case domain.UploadCompleted, domain.UploadCompleting:
+		return s.recoverCompleted(ctx, req.Principal, up, expected, now)
+	case domain.UploadAborted:
+		return UploadResult{}, fmt.Errorf("%w: upload was aborted", domain.ErrGone)
+	}
+	if !now.Before(up.ExpiresAt) {
+		return UploadResult{}, fmt.Errorf("%w: upload session expired", domain.ErrGone)
+	}
+	claimed, err := s.repo.ClaimUploadSession(ctx, up.ID)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	if !claimed {
+		latest, getErr := s.repo.GetUploadSession(ctx, up.ID)
+		if getErr != nil {
+			return UploadResult{}, getErr
+		}
+		return s.recoverCompleted(ctx, req.Principal, latest, expected, now)
+	}
+	completed := false
+	defer func() {
+		if !completed {
+			if err := s.repo.ReleaseUploadSession(context.WithoutCancel(ctx), up.ID); err != nil {
+				s.logger.WarnContext(ctx, "release upload session failed", "upload_id", up.ID, "error", err)
+			}
+		}
+	}()
+
+	parts, err := s.repo.ListUploadParts(ctx, up.ID)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	if err := validateUploadParts(up, parts); err != nil {
+		return UploadResult{}, err
+	}
+	spool, hash, err := s.assembleParts(ctx, up, parts)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	spoolName := spool.Name()
+	defer func() {
+		_ = spool.Close()
+		_ = os.Remove(spoolName)
+	}()
+	if expected != nil && hash != *expected {
+		return UploadResult{}, fmt.Errorf("%w: content hash mismatch", domain.ErrInvalid)
+	}
+	spoolSize, err := spool.Seek(0, io.SeekEnd)
+	if err != nil {
+		return UploadResult{}, fmt.Errorf("seek assembled upload: %w", err)
+	}
+	if spoolSize != up.Size {
+		return UploadResult{}, fmt.Errorf("%w: assembled size %d does not match declared %d", domain.ErrInvalid, spoolSize, up.Size)
+	}
+	if err := s.checkQuota(ctx, up.OwnerID, 1, up.Size, hash); err != nil {
+		return UploadResult{}, err
+	}
+	desc, blobCreated, err := s.ensureBlob(ctx, hash, spool, up.Size)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	fileID := s.newID()
+	if up.FileID != nil {
+		fileID = *up.FileID
+	}
+	file := domain.File{
+		ID:          fileID,
+		OwnerID:     up.OwnerID,
+		Name:        up.Name,
+		ContentType: up.ContentType,
+		Size:        up.Size,
+		Hash:        hash,
+		CreatedAt:   s.now().UTC(),
+	}
+	meta := domain.Blob{Hash: hash, Size: up.Size, StoredSize: desc.StoredSize, Codec: desc.Codec}
+	res, err := s.registerFile(ctx, req.Principal, file, meta)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	if _, err := s.repo.CompleteUploadSession(ctx, up.ID, now); err != nil {
+		return UploadResult{}, err
+	}
+	completed = true
+	if err := s.parts.RemoveUpload(context.WithoutCancel(ctx), up.ID); err != nil {
+		s.logger.WarnContext(ctx, "remove upload parts failed", "upload_id", up.ID, "error", err)
+	}
+	res.BlobCreated = blobCreated
+	if res.FileCreated {
+		if blobCreated {
+			s.observe(s.uploadNew)
+		} else {
+			s.observe(s.uploadDedup)
+		}
+		s.audit(ctx, req.Principal, domain.ActionFileUpload, "success", &res.File)
+		if s.uploadedB != nil {
+			s.uploadedB.Add(uint64(up.Size)) //nolint:gosec // size is positive
+		}
+	}
+	s.logger.InfoContext(ctx, "multipart upload completed", "upload_id", up.ID, "file_id", res.File.ID,
+		"size", res.File.Size, "hash", blob.HashHex(hash), "blob_created", blobCreated)
+	return res, nil
+}
+
+// recoverCompleted resolves retries of an already completed (or interrupted
+// finalisation) upload without re-reading parts.
+func (s *Service) recoverCompleted(ctx context.Context, p auth.Principal, up domain.UploadSession, expected *[32]byte, now time.Time) (UploadResult, error) {
+	if up.FileID == nil {
+		return UploadResult{}, fmt.Errorf("%w: upload has no file", domain.ErrConflict)
+	}
+	file, err := s.repo.GetFile(ctx, *up.FileID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return UploadResult{}, fmt.Errorf("%w: upload is being completed, retry shortly", domain.ErrConflict)
+		}
+		return UploadResult{}, err
+	}
+	if file.OwnerID != p.UserID && !p.Has(auth.ScopeAdmin) {
+		return UploadResult{}, domain.ErrForbidden
+	}
+	if file.Size != up.Size {
+		return UploadResult{}, fmt.Errorf("%w: completed file size does not match", domain.ErrConflict)
+	}
+	if expected != nil && file.Hash != *expected {
+		return UploadResult{}, fmt.Errorf("%w: completed file hash does not match", domain.ErrConflict)
+	}
+	if up.Status == domain.UploadCompleting {
+		if _, err := s.repo.CompleteUploadSession(ctx, up.ID, now); err != nil {
+			return UploadResult{}, err
+		}
+	}
+	if err := s.parts.RemoveUpload(context.WithoutCancel(ctx), up.ID); err != nil {
+		s.logger.WarnContext(ctx, "remove upload parts failed", "upload_id", up.ID, "error", err)
+	}
+	return UploadResult{File: file, FileCreated: false, BlobCreated: false}, nil
+}
+
+func validateUploadParts(up domain.UploadSession, parts []domain.UploadPart) error {
+	count := up.PartCount()
+	if count <= 0 || count > MaxUploadParts {
+		return fmt.Errorf("%w: invalid part count", domain.ErrInvalid)
+	}
+	if len(parts) != count {
+		return fmt.Errorf("%w: received %d of %d parts", domain.ErrInvalid, len(parts), count)
+	}
+	for i := range parts {
+		want := up.PartSize
+		if parts[i].Number == count {
+			want = up.Size - int64(count-1)*up.PartSize
+		}
+		if parts[i].Number != i+1 {
+			return fmt.Errorf("%w: missing or out of order part %d", domain.ErrInvalid, i+1)
+		}
+		if parts[i].Size != want {
+			return fmt.Errorf("%w: part %d has %d bytes, expected %d", domain.ErrInvalid, parts[i].Number, parts[i].Size, want)
+		}
+	}
+	return nil
+}
+
+func (s *Service) assembleParts(ctx context.Context, up domain.UploadSession, parts []domain.UploadPart) (*os.File, [32]byte, error) {
+	spool, err := s.spool.NewSpool(ctx)
+	if err != nil {
+		return nil, [32]byte{}, fmt.Errorf("create completion spool: %w", err)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = spool.Close()
+			_ = os.Remove(spool.Name())
+		}
+	}()
+	total := sha256.New()
+	var written int64
+	for i := range parts {
+		r, err := s.parts.OpenPart(ctx, up.ID, parts[i].Number)
+		if err != nil {
+			return nil, [32]byte{}, fmt.Errorf("open part %d: %w", parts[i].Number, err)
+		}
+		partHash := sha256.New()
+		n, copyErr := copyWithLimit(ctx, io.MultiWriter(spool, total, partHash), r, parts[i].Size)
+		closeErr := r.Close()
+		if copyErr != nil {
+			if errors.Is(copyErr, errLimitExceeded) {
+				return nil, [32]byte{}, fmt.Errorf("%w: stored part %d is larger than recorded", domain.ErrInvalid, parts[i].Number)
+			}
+			return nil, [32]byte{}, fmt.Errorf("assemble part %d: %w", parts[i].Number, copyErr)
+		}
+		if closeErr != nil {
+			return nil, [32]byte{}, fmt.Errorf("close part %d: %w", parts[i].Number, closeErr)
+		}
+		if n != parts[i].Size {
+			return nil, [32]byte{}, fmt.Errorf("%w: stored part %d has %d bytes, expected %d", domain.ErrInvalid, parts[i].Number, n, parts[i].Size)
+		}
+		var got [32]byte
+		copy(got[:], partHash.Sum(nil))
+		if got != parts[i].Hash {
+			return nil, [32]byte{}, fmt.Errorf("%w: stored part %d checksum mismatch", domain.ErrInvalid, parts[i].Number)
+		}
+		written += n
+	}
+	if written != up.Size {
+		return nil, [32]byte{}, fmt.Errorf("%w: assembled %d bytes, expected %d", domain.ErrInvalid, written, up.Size)
+	}
+	var hash [32]byte
+	copy(hash[:], total.Sum(nil))
+	ok = true
+	return spool, hash, nil
+}
+
+func checkUploadAccess(p auth.Principal, up domain.UploadSession) error {
+	if p.Has(auth.ScopeAdmin) || up.OwnerID == p.UserID {
+		return nil
+	}
+	return domain.ErrNotFound
 }
 
 // Download is an open file payload.
@@ -819,6 +1328,7 @@ type GCReport struct {
 	OrphanFilesFound  int
 	OrphanFilesDelete int
 	TrashPurged       int
+	UploadsDeleted    int
 	AuditPruned       int64
 	DryRun            bool
 	// Skipped is true when another GC run holds the cross-instance lease.
@@ -950,7 +1460,29 @@ func (s *Service) GC(ctx context.Context, opts GCOptions) (GCReport, error) {
 		return report, fmt.Errorf("walk blob store: %w", err)
 	}
 
-	// 4. Prune old audit events.
+	// 4. Remove expired multipart upload sessions and their staged parts.
+	if s.parts != nil {
+		uploads, err := s.repo.ListExpiredUploadSessions(ctx, now, opts.Limit)
+		if err != nil {
+			return report, err
+		}
+		for i := range uploads {
+			if opts.DryRun {
+				report.UploadsDeleted++
+				continue
+			}
+			if err := s.parts.RemoveUpload(context.WithoutCancel(ctx), uploads[i].ID); err != nil {
+				s.logger.WarnContext(ctx, "remove expired upload parts failed", "upload_id", uploads[i].ID, "error", err)
+				continue
+			}
+			if err := s.repo.DeleteUploadSession(ctx, uploads[i].ID); err != nil {
+				return report, err
+			}
+			report.UploadsDeleted++
+		}
+	}
+
+	// 5. Prune old audit events.
 	if opts.AuditRetention > 0 && !opts.DryRun {
 		pruned, err := s.repo.PruneAudit(ctx, now.Add(-opts.AuditRetention))
 		if err != nil {
@@ -959,11 +1491,12 @@ func (s *Service) GC(ctx context.Context, opts GCOptions) (GCReport, error) {
 		report.AuditPruned = pruned
 	}
 
-	if report.BlobRowsDeleted > 0 || report.OrphanFilesFound > 0 || report.TrashPurged > 0 || report.AuditPruned > 0 {
+	if report.BlobRowsDeleted > 0 || report.OrphanFilesFound > 0 || report.TrashPurged > 0 || report.UploadsDeleted > 0 || report.AuditPruned > 0 {
 		s.logger.InfoContext(ctx, "garbage collection finished",
 			"dry_run", opts.DryRun, "trash_purged", report.TrashPurged,
 			"blob_rows_deleted", report.BlobRowsDeleted, "blob_files_deleted", report.BlobFilesDeleted,
-			"orphan_files", report.OrphanFilesFound, "audit_pruned", report.AuditPruned,
+			"orphan_files", report.OrphanFilesFound, "uploads_deleted", report.UploadsDeleted,
+			"audit_pruned", report.AuditPruned,
 		)
 	}
 	return report, nil

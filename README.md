@@ -6,12 +6,13 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)](go.mod)
 
-> 当前版本为 `v0.4`：新增**多用户账户体系**（注册、登录、会话、用户级文件隔离、自助 API Key、管理员用户管理）。剩余路线见 [TODO.md](TODO.md)。
+> 当前版本为 `v0.5`：新增**分片/断点续传上传**；`v0.4` 引入多用户账户体系（注册、登录、会话、用户级文件隔离、自助 API Key、管理员用户管理）。剩余路线见 [TODO.md](TODO.md)。
 
 ## 特性
 
 - **多用户**：用户名/邮箱注册、bcrypt 密码哈希、`ses_` 登录会话（仅存哈希、可撤销、可过期）、用户级文件/分享隔离；保留 API Key 作为编程凭证，并支持用户自助创建/撤销。
 - **内容去重**：以明文 SHA-256 为内容地址，相同内容在磁盘与数据库中只保存一份；文件记录与物理 Blob 分离，删除最后一个引用时才回收数据。
+- **分片/断点续传**：`POST /api/v1/uploads` 创建会话，分片可乱序/重传，`GET` 查询已收分片后续传，`POST .../complete` 流式校验哈希并组装；会话过期由 GC 清理。
 - **秒传**：`HEAD /api/v1/blobs/{hash}` 预检 + `POST /api/v1/files/instant` 直接创建文件记录。仅允许对**自己已拥有**的内容秒传，避免跨租户探测/窃取。
 - **签名分享**：为文件创建 `shr_` 令牌链接，支持过期时间与最大下载次数；令牌仅存 SHA-256，可随时撤销，公开下载无需 API Key，支持 `Range`/`ETag`。
 - **自适应压缩**：默认 zstd（级别可配），压缩无收益或小于阈值时自动回退为原文；每个 Blob 自带描述头。
@@ -93,6 +94,11 @@ make build
 | `DELETE` | `/api/v1/me/api-keys/{id}` | `write` | 撤销自己的 API Key |
 | `GET`/`PATCH` | `/api/v1/admin/users[/{id}]` | `admin` | 管理员查看/禁用用户、授予管理员 |
 | `POST` | `/api/v1/files` | `write` | 上传原始字节流，`X-File-Name` 指定文件名 |
+| `POST` | `/api/v1/uploads` | `write` | 创建分片上传会话 |
+| `GET` | `/api/v1/uploads[/{id}]` | `read` | 列出/查询可续传会话与已收分片 |
+| `PUT` | `/api/v1/uploads/{id}/parts/{part}` | `write` | 上传/替换单个分片 |
+| `POST` | `/api/v1/uploads/{id}/complete` | `write` | 校验并组装分片，创建文件 |
+| `DELETE` | `/api/v1/uploads/{id}` | `write` | 中止分片上传并删除分片 |
 | `POST` | `/api/v1/files/instant` | `write` | 秒传：为自己已拥有的 hash 新建文件记录 |
 | `POST` | `/api/v1/files/batch-delete` | `write` | 批量软删除/清除（≤1000 个） |
 | `POST` | `/api/v1/files/batch-restore` | `write` | 批量从回收站恢复 |

@@ -19,6 +19,7 @@ import (
 	"github.com/123panNextGen/123png-server/internal/auth"
 	"github.com/123panNextGen/123png-server/internal/domain"
 	"github.com/123panNextGen/123png-server/internal/storage/blob"
+	partstore "github.com/123panNextGen/123png-server/internal/storage/upload"
 )
 
 // fakeRepo is an in-memory Repository used to test the service in isolation.
@@ -28,14 +29,18 @@ type fakeRepo struct {
 	blobs       map[[32]byte]domain.Blob
 	audits      []domain.AuditEvent
 	shares      map[uuid.UUID]domain.Share
+	uploads     map[uuid.UUID]domain.UploadSession
+	uploadParts map[uuid.UUID]map[int]domain.UploadPart
 	gcLeaseBusy bool
 }
 
 func newFakeRepo() *fakeRepo {
 	return &fakeRepo{
-		files:  make(map[uuid.UUID]domain.File),
-		blobs:  make(map[[32]byte]domain.Blob),
-		shares: make(map[uuid.UUID]domain.Share),
+		files:       make(map[uuid.UUID]domain.File),
+		blobs:       make(map[[32]byte]domain.Blob),
+		shares:      make(map[uuid.UUID]domain.Share),
+		uploads:     make(map[uuid.UUID]domain.UploadSession),
+		uploadParts: make(map[uuid.UUID]map[int]domain.UploadPart),
 	}
 }
 
@@ -290,6 +295,153 @@ func (r *fakeRepo) ConsumeShareDownload(_ context.Context, id uuid.UUID, now tim
 	return true, nil
 }
 
+func (r *fakeRepo) CreateUploadSession(_ context.Context, up domain.UploadSession) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.uploads[up.ID]; ok {
+		return domain.ErrDuplicate
+	}
+	r.uploads[up.ID] = up
+	return nil
+}
+
+func (r *fakeRepo) GetUploadSession(_ context.Context, id uuid.UUID) (domain.UploadSession, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	up, ok := r.uploads[id]
+	if !ok {
+		return domain.UploadSession{}, domain.ErrNotFound
+	}
+	return up, nil
+}
+
+func (r *fakeRepo) ListUploadSessions(_ context.Context, owner uuid.UUID, limit int) ([]domain.UploadSession, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []domain.UploadSession
+	for _, up := range r.uploads {
+		if up.OwnerID == owner && up.Status == domain.UploadActive {
+			out = append(out, up)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (r *fakeRepo) CountActiveUploadSessions(_ context.Context, owner uuid.UUID, now time.Time) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var n int64
+	for _, up := range r.uploads {
+		if up.OwnerID == owner && (up.Status == domain.UploadActive || up.Status == domain.UploadCompleting) && now.Before(up.ExpiresAt) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (r *fakeRepo) ListUploadParts(_ context.Context, uploadID uuid.UUID) ([]domain.UploadPart, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	parts := r.uploadParts[uploadID]
+	out := make([]domain.UploadPart, 0, len(parts))
+	for _, p := range parts {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
+	return out, nil
+}
+
+func (r *fakeRepo) PutUploadPart(_ context.Context, p domain.UploadPart, now time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	up, ok := r.uploads[p.UploadID]
+	if !ok || up.Status != domain.UploadActive || !now.Before(up.ExpiresAt) {
+		return false, nil
+	}
+	if r.uploadParts[p.UploadID] == nil {
+		r.uploadParts[p.UploadID] = make(map[int]domain.UploadPart)
+	}
+	r.uploadParts[p.UploadID][p.Number] = p
+	return true, nil
+}
+
+func (r *fakeRepo) ClaimUploadSession(_ context.Context, id uuid.UUID) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	up, ok := r.uploads[id]
+	if !ok || up.Status != domain.UploadActive {
+		return false, nil
+	}
+	up.Status = domain.UploadCompleting
+	r.uploads[id] = up
+	return true, nil
+}
+
+func (r *fakeRepo) ReleaseUploadSession(_ context.Context, id uuid.UUID) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	up, ok := r.uploads[id]
+	if ok && up.Status == domain.UploadCompleting {
+		up.Status = domain.UploadActive
+		r.uploads[id] = up
+	}
+	return nil
+}
+
+func (r *fakeRepo) CompleteUploadSession(_ context.Context, id uuid.UUID, now time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	up, ok := r.uploads[id]
+	if !ok || up.Status != domain.UploadCompleting {
+		return false, nil
+	}
+	up.Status = domain.UploadCompleted
+	up.CompletedAt = &now
+	r.uploads[id] = up
+	return true, nil
+}
+
+func (r *fakeRepo) AbortUploadSession(_ context.Context, id uuid.UUID, now time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	up, ok := r.uploads[id]
+	if !ok || up.Status != domain.UploadActive {
+		return false, nil
+	}
+	up.Status = domain.UploadAborted
+	up.CompletedAt = &now
+	r.uploads[id] = up
+	return true, nil
+}
+
+func (r *fakeRepo) ListExpiredUploadSessions(_ context.Context, cutoff time.Time, limit int) ([]domain.UploadSession, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []domain.UploadSession
+	for _, up := range r.uploads {
+		if !up.ExpiresAt.After(cutoff) {
+			out = append(out, up)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ExpiresAt.Before(out[j].ExpiresAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (r *fakeRepo) DeleteUploadSession(_ context.Context, id uuid.UUID) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.uploads, id)
+	delete(r.uploadParts, id)
+	return nil
+}
+
 func (r *fakeRepo) TryGCLease(context.Context) (func(), bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -403,10 +555,18 @@ func newTestEnvWith(t *testing.T, overrides Options) *testEnv {
 		t.Fatalf("NewFS: %v", err)
 	}
 	repo := newFakeRepo()
+	parts, err := partstore.New(dir, false)
+	if err != nil {
+		t.Fatalf("upload.New: %v", err)
+	}
 	env := &testEnv{repo: repo, fs: fs, dir: dir, now: time.Now().UTC()}
 	overrides.Repository = repo
 	overrides.Blobs = fs
 	overrides.Spooler = fs
+	overrides.Parts = parts
+	if overrides.PartSize == 0 {
+		overrides.PartSize = 1 << 20
+	}
 	if overrides.MaxUploadBytes == 0 {
 		overrides.MaxUploadBytes = 1 << 20
 	}

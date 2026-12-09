@@ -852,6 +852,197 @@ func (s *Store) RevokeAPIKeyForUser(ctx context.Context, id, userID uuid.UUID) (
 	return true, out, nil
 }
 
+// CreateUploadSession inserts a resumable multipart upload.
+func (s *Store) CreateUploadSession(ctx context.Context, up domain.UploadSession) error {
+	var hash []byte
+	if up.Hash != nil {
+		hash = up.Hash[:]
+	}
+	_, err := s.pool.Exec(ctx, `INSERT INTO upload_sessions
+		(id, owner_id, name, content_type, size_bytes, part_size, hash, status, file_id, created_at, expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		up.ID, up.OwnerID, up.Name, up.ContentType, up.Size, up.PartSize, hash, string(up.Status), up.FileID, up.CreatedAt, up.ExpiresAt)
+	if err != nil {
+		return fmt.Errorf("create upload session: %w", err)
+	}
+	return nil
+}
+
+// GetUploadSession loads a multipart session by id.
+func (s *Store) GetUploadSession(ctx context.Context, id uuid.UUID) (domain.UploadSession, error) {
+	row := s.pool.QueryRow(ctx, `SELECT id, owner_id, name, content_type, size_bytes, part_size, hash, status, file_id, created_at, expires_at, completed_at
+		FROM upload_sessions WHERE id = $1`, id)
+	up, err := scanUploadSession(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.UploadSession{}, domain.ErrNotFound
+	}
+	return up, err
+}
+
+// ListUploadSessions returns a user's active sessions, newest first.
+func (s *Store) ListUploadSessions(ctx context.Context, owner uuid.UUID, limit int) ([]domain.UploadSession, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.pool.Query(ctx, `SELECT id, owner_id, name, content_type, size_bytes, part_size, hash, status, file_id, created_at, expires_at, completed_at
+		FROM upload_sessions WHERE owner_id = $1 AND status = 'active' AND expires_at > now()
+		ORDER BY created_at DESC LIMIT $2`, owner, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list upload sessions: %w", err)
+	}
+	defer rows.Close()
+	var out []domain.UploadSession
+	for rows.Next() {
+		up, err := scanUploadSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, up)
+	}
+	return out, rows.Err()
+}
+
+// CountActiveUploadSessions counts resumable sessions for a user.
+func (s *Store) CountActiveUploadSessions(ctx context.Context, owner uuid.UUID, now time.Time) (int64, error) {
+	var n int64
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM upload_sessions
+		WHERE owner_id = $1 AND status IN ('active', 'completing') AND expires_at > $2`, owner, now).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count active upload sessions: %w", err)
+	}
+	return n, nil
+}
+
+// ListUploadParts returns a session's received parts in order.
+func (s *Store) ListUploadParts(ctx context.Context, uploadID uuid.UUID) ([]domain.UploadPart, error) {
+	rows, err := s.pool.Query(ctx, `SELECT upload_id, part_number, size_bytes, hash, created_at
+		FROM upload_parts WHERE upload_id = $1 ORDER BY part_number`, uploadID)
+	if err != nil {
+		return nil, fmt.Errorf("list upload parts: %w", err)
+	}
+	defer rows.Close()
+	var out []domain.UploadPart
+	for rows.Next() {
+		var (
+			p    domain.UploadPart
+			hash []byte
+		)
+		if err := rows.Scan(&p.UploadID, &p.Number, &p.Size, &hash, &p.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan upload part: %w", err)
+		}
+		copy(p.Hash[:], hash)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// PutUploadPart records a received part. It returns false when the session is
+// no longer active (completed, aborted or expired), preventing late chunks
+// from resurrecting a finished upload.
+func (s *Store) PutUploadPart(ctx context.Context, p domain.UploadPart, now time.Time) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `INSERT INTO upload_parts (upload_id, part_number, size_bytes, hash, created_at)
+		SELECT $1,$2,$3,$4,$5
+		WHERE EXISTS (SELECT 1 FROM upload_sessions WHERE id = $1 AND status = 'active' AND expires_at > $5)
+		ON CONFLICT (upload_id, part_number) DO UPDATE SET size_bytes = EXCLUDED.size_bytes, hash = EXCLUDED.hash, created_at = EXCLUDED.created_at`,
+		p.UploadID, p.Number, p.Size, p.Hash[:], now)
+	if err != nil {
+		return false, fmt.Errorf("put upload part: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// ClaimUploadSession moves an active session to completing so concurrent
+// completions cannot both assemble and register the file.
+func (s *Store) ClaimUploadSession(ctx context.Context, id uuid.UUID) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE upload_sessions SET status = 'completing'
+		WHERE id = $1 AND status = 'active'`, id)
+	if err != nil {
+		return false, fmt.Errorf("claim upload session: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// ReleaseUploadSession returns a claimed session to active after a failed
+// completion attempt so the client can retry.
+func (s *Store) ReleaseUploadSession(ctx context.Context, id uuid.UUID) error {
+	if _, err := s.pool.Exec(ctx, `UPDATE upload_sessions SET status = 'active' WHERE id = $1 AND status = 'completing'`, id); err != nil {
+		return fmt.Errorf("release upload session: %w", err)
+	}
+	return nil
+}
+
+// CompleteUploadSession marks a claimed session completed.
+func (s *Store) CompleteUploadSession(ctx context.Context, id uuid.UUID, now time.Time) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE upload_sessions SET status = 'completed', completed_at = $2
+		WHERE id = $1 AND status = 'completing'`, id, now)
+	if err != nil {
+		return false, fmt.Errorf("complete upload session: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// AbortUploadSession marks an active session aborted.
+func (s *Store) AbortUploadSession(ctx context.Context, id uuid.UUID, now time.Time) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE upload_sessions SET status = 'aborted', completed_at = $2
+		WHERE id = $1 AND status = 'active'`, id, now)
+	if err != nil {
+		return false, fmt.Errorf("abort upload session: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// ListExpiredUploadSessions returns sessions whose retention deadline passed.
+func (s *Store) ListExpiredUploadSessions(ctx context.Context, cutoff time.Time, limit int) ([]domain.UploadSession, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.pool.Query(ctx, `SELECT id, owner_id, name, content_type, size_bytes, part_size, hash, status, file_id, created_at, expires_at, completed_at
+		FROM upload_sessions WHERE expires_at <= $1 ORDER BY expires_at LIMIT $2`, cutoff, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list expired upload sessions: %w", err)
+	}
+	defer rows.Close()
+	var out []domain.UploadSession
+	for rows.Next() {
+		up, err := scanUploadSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, up)
+	}
+	return out, rows.Err()
+}
+
+// DeleteUploadSession removes a session and cascades its part rows.
+func (s *Store) DeleteUploadSession(ctx context.Context, id uuid.UUID) error {
+	if _, err := s.pool.Exec(ctx, `DELETE FROM upload_sessions WHERE id = $1`, id); err != nil {
+		return fmt.Errorf("delete upload session: %w", err)
+	}
+	return nil
+}
+
+func scanUploadSession(row scanner) (domain.UploadSession, error) {
+	var (
+		up          domain.UploadSession
+		hash        []byte
+		status      string
+		fileID      *uuid.UUID
+		completedAt *time.Time
+	)
+	if err := row.Scan(&up.ID, &up.OwnerID, &up.Name, &up.ContentType, &up.Size, &up.PartSize,
+		&hash, &status, &fileID, &up.CreatedAt, &up.ExpiresAt, &completedAt); err != nil {
+		return domain.UploadSession{}, err
+	}
+	if len(hash) > 0 {
+		var h [32]byte
+		copy(h[:], hash)
+		up.Hash = &h
+	}
+	up.Status = domain.UploadStatus(status)
+	up.FileID = fileID
+	up.CompletedAt = completedAt
+	return up, nil
+}
+
 // CreateShare inserts a signed share link record.
 func (s *Store) CreateShare(ctx context.Context, share domain.Share) error {
 	_, err := s.pool.Exec(ctx, `INSERT INTO shares

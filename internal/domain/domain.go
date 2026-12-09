@@ -88,6 +88,8 @@ type Blob struct {
 // Audit actions recorded by the service.
 const (
 	ActionFileUpload    = "file.upload"
+	ActionUploadCreate  = "upload.create"
+	ActionUploadAbort   = "upload.abort"
 	ActionFileInstant   = "file.instant"
 	ActionFileDownload  = "file.download"
 	ActionFileDelete    = "file.delete"
@@ -174,6 +176,57 @@ type Session struct {
 // Active reports whether the session may be used at now.
 func (s Session) Active(now time.Time) bool {
 	return s.RevokedAt == nil && now.Before(s.ExpiresAt)
+}
+
+// UploadStatus tracks a multipart upload session.
+type UploadStatus string
+
+// Supported multipart upload statuses.
+const (
+	UploadActive     UploadStatus = "active"
+	UploadCompleting UploadStatus = "completing"
+	UploadCompleted  UploadStatus = "completed"
+	UploadAborted    UploadStatus = "aborted"
+)
+
+// Valid reports whether s is a supported upload status.
+func (s UploadStatus) Valid() bool {
+	return s == UploadActive || s == UploadCompleting || s == UploadCompleted || s == UploadAborted
+}
+
+// UploadSession is a resumable multipart upload. Hash is the optional expected
+// SHA-256 of the complete plaintext; FileID is set once completion registers
+// the file.
+type UploadSession struct {
+	ID          uuid.UUID
+	OwnerID     uuid.UUID
+	Name        string
+	ContentType string
+	Size        int64
+	PartSize    int64
+	Hash        *[32]byte
+	Status      UploadStatus
+	FileID      *uuid.UUID
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
+	CompletedAt *time.Time
+}
+
+// PartCount returns the number of parts required for the declared size.
+func (u UploadSession) PartCount() int {
+	if u.PartSize <= 0 || u.Size <= 0 {
+		return 0
+	}
+	return int((u.Size + u.PartSize - 1) / u.PartSize)
+}
+
+// UploadPart is one received chunk of a multipart upload.
+type UploadPart struct {
+	UploadID  uuid.UUID
+	Number    int
+	Size      int64
+	Hash      [32]byte
+	CreatedAt time.Time
 }
 
 // AuditEvent is an append-only security/operations record.

@@ -87,6 +87,14 @@ storage.example.com {
 
 GC 使用数据库 advisory lock 做跨实例互斥：同一时刻只有一个 GC 在跑，其余运行会输出 `skipped=true` 并正常退出。该租约只防止并发 GC，**不**使多个实例共享同一 `STORAGE_DIR` 变成受支持拓扑。
 
+### 分片上传
+
+- 会话默认 24h（`UPLOAD_SESSION_TTL`）；过期后客户端收到 `410`，需重新创建。
+- 分片暂存在 `STORAGE_DIR/tmp/uploads/`；完成前不产生 Blob。GC 会删除过期会话的元数据与分片。
+- 客户端通过 `GET /api/v1/uploads/{id}` 获取已收分片，只补传缺失编号；单片刻度由创建响应中的 `part_size` 决定。
+- `admin gc` 输出新增 `uploads_deleted` 计数；磁盘空间未释放时检查 `admin gc -dry-run`。
+- 分片上传依赖本地暂存目录，与当前“单实例独享本地存储”的部署假设一致。
+
 ### 回收站与合规
 
 - 删除文件默认进入回收站（`STORAGE_TRASH_RETENTION`，默认 7 天）。回收站继续占用磁盘与 Blob 引用。
@@ -187,7 +195,9 @@ DATABASE_URL=... STORAGE_DIR=/data/blobs ./scripts/restore.sh /backups/<ts> --fo
 
 - `413`：`MAX_UPLOAD_BYTES` 或反向代理 `client_max_body_size` 限制。
 - `400`：文件名包含 `/`、`\`、控制字符或超长；`X-File-Id` 非 UUID；声明长度与实际不符。
-- `409`：`X-File-Id` 重试但内容不同（客户端 bug 或重放）。
+- `409`：`X-File-Id` 重试但内容不同（客户端 bug 或重放）；分片会话已完成/中止/正在完成。
+- 分片 `400`：片号越界、非末片不等于 `part_size`、末片大小不符或分片哈希损坏。
+- 分片 `410`：会话过期；重新 `POST /api/v1/uploads`。
 - `500`：查看日志中的 `store blob`/`register file` 错误；检查磁盘空间与 inode。
 - `507`：配额超限；检查 `admin stats`、用户用量或全局存储上限。
 - 登录 `401 invalid_credentials`：用户名/邮箱或密码错误（不会区分用户是否存在）。

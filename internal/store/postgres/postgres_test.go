@@ -46,7 +46,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	if _, err := db.Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `TRUNCATE files, blobs, api_keys, shares, sessions, audit_events, users RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE files, blobs, api_keys, shares, sessions, audit_events, upload_sessions, users RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	return pool
@@ -608,5 +608,85 @@ func TestUsersSessionsAndUserKeys(t *testing.T) {
 	}
 	if u, _ := repo.GetUser(ctx, user.ID); u.IsAdmin != true || u.LastLoginAt == nil {
 		t.Fatalf("updated user = %+v", u)
+	}
+}
+
+func TestUploadSessionLifecycle(t *testing.T) {
+	pool := testPool(t)
+	repo := New(pool)
+	ctx := context.Background()
+	key := createKey(t, repo)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	hash := sha256.Sum256([]byte("part"))
+	id := uuid.New()
+	fileID := uuid.New()
+	up := domain.UploadSession{
+		ID: id, OwnerID: key.UserID, Name: "big.bin", ContentType: "application/octet-stream",
+		Size: 2 << 20, PartSize: 1 << 20, Status: domain.UploadActive,
+		FileID: &fileID, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	if err := repo.CreateUploadSession(ctx, up); err != nil {
+		t.Fatalf("CreateUploadSession: %v", err)
+	}
+	got, err := repo.GetUploadSession(ctx, id)
+	if err != nil || got.OwnerID != key.UserID || got.PartCount() != 2 || got.FileID == nil {
+		t.Fatalf("GetUploadSession = %+v, %v", got, err)
+	}
+	sessions, err := repo.ListUploadSessions(ctx, key.UserID, 10)
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("ListUploadSessions = %d, %v", len(sessions), err)
+	}
+	if n, err := repo.CountActiveUploadSessions(ctx, key.UserID, now); err != nil || n != 1 {
+		t.Fatalf("CountActiveUploadSessions = %d, %v", n, err)
+	}
+
+	part := domain.UploadPart{UploadID: id, Number: 1, Size: 1 << 20, Hash: hash, CreatedAt: now}
+	ok, err := repo.PutUploadPart(ctx, part, now)
+	if err != nil || !ok {
+		t.Fatalf("PutUploadPart = %v, %v", ok, err)
+	}
+	// Overwrite is allowed while active.
+	part.CreatedAt = now.Add(time.Second)
+	if ok, err := repo.PutUploadPart(ctx, part, now.Add(time.Second)); err != nil || !ok {
+		t.Fatalf("overwrite part = %v, %v", ok, err)
+	}
+	parts, err := repo.ListUploadParts(ctx, id)
+	if err != nil || len(parts) != 1 || parts[0].Hash != hash {
+		t.Fatalf("ListUploadParts = %+v, %v", parts, err)
+	}
+
+	if ok, err := repo.ClaimUploadSession(ctx, id); err != nil || !ok {
+		t.Fatalf("Claim = %v, %v", ok, err)
+	}
+	// Parts cannot be added while completing.
+	if ok, _ := repo.PutUploadPart(ctx, part, now.Add(2*time.Second)); ok {
+		t.Fatal("part accepted while completing")
+	}
+	if err := repo.ReleaseUploadSession(ctx, id); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if ok, _ := repo.ClaimUploadSession(ctx, id); !ok {
+		t.Fatal("claim after release failed")
+	}
+	if ok, err := repo.CompleteUploadSession(ctx, id, now.Add(3*time.Second)); err != nil || !ok {
+		t.Fatalf("Complete = %v, %v", ok, err)
+	}
+	got, _ = repo.GetUploadSession(ctx, id)
+	if got.Status != domain.UploadCompleted || got.CompletedAt == nil {
+		t.Fatalf("completed session = %+v", got)
+	}
+	if n, err := repo.CountActiveUploadSessions(ctx, key.UserID, now); err != nil || n != 0 {
+		t.Fatalf("active count after complete = %d, %v", n, err)
+	}
+
+	expired, err := repo.ListExpiredUploadSessions(ctx, now.Add(2*time.Hour), 10)
+	if err != nil || len(expired) != 1 {
+		t.Fatalf("ListExpiredUploadSessions = %d, %v", len(expired), err)
+	}
+	if err := repo.DeleteUploadSession(ctx, id); err != nil {
+		t.Fatalf("DeleteUploadSession: %v", err)
+	}
+	if _, err := repo.GetUploadSession(ctx, id); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("session after delete = %v", err)
 	}
 }

@@ -48,6 +48,14 @@ internal/domain  → 仅 uuid + blob.Codec
    - 若 `X-File-Id` 已存在且内容一致 → 幂等返回原记录（`200`）；内容不一致 → `409`。
 5. 响应 `201/200`，返回元数据与 `Location`，`deduplicated` 表示是否复用了已有 Blob。
 
+### 分片上传 `POST /api/v1/uploads`
+
+1. 创建会话：校验文件名/媒体类型/精确大小/分片大小，生成会话 id 与目标文件 id（用于完成幂等），写入 `upload_sessions`，返回 `part_size` 与过期时间。
+2. 上传分片：校验所有者、会话状态（仅 `active`）、未过期、片号范围与期望大小；`upload.Store` 以临时文件 + `fsync` + rename 原子写入 `STORAGE_DIR/tmp/uploads/<session>/part-N`，同时计算分片 SHA-256；随后条件写入 `upload_parts`（仅会话仍活跃时成功）。
+3. 完成：把会话从 `active` 原子置为 `completing`（防止并发重复组装），校验分片齐全/顺序/大小/哈希，流式拼接并计算整体 SHA-256，校验声明哈希与配额，复用普通上传的 `ensureBlob` + `registerFile`；成功后置 `completed`、删除分片。
+4. 失败会释放回 `active` 以便重试；若进程在文件注册后、会话完成前崩溃，重试通过 `file_id` 幂等识别并补完状态。
+5. 中止：置 `aborted` 并删除分片；过期会话由 GC 删除元数据与分片。
+
 ### 秒传 `POST /api/v1/files/instant`
 
 1. 客户端先 `GET/HEAD /api/v1/blobs/{hash}` 预检；服务端仅在**调用者已拥有该内容的活跃文件**（或 `admin`）时返回 `200` 与大小，避免跨租户探测。
@@ -93,6 +101,7 @@ internal/domain  → 仅 uuid + blob.Codec
 - **过期回收站**：删除 `deleted_at` 早于 `STORAGE_TRASH_RETENTION` 的文件并回收 Blob（审计 outcome=expired）。
 - **无引用元数据**：删除 `ref_count = 0` 且早于保护窗口的行，同时删除物理文件。
 - **孤儿文件**：遍历目录，若文件在 DB 中无对应行且修改时间早于保护窗口，则删除。
+- **过期分片会话**：删除 `expires_at` 已过的 `upload_sessions` 与 `tmp/uploads/<id>/`。
 - **审计裁剪**：删除早于 `AUDIT_RETENTION` 的事件（`0` 关闭）。
 - 保护窗口（`STORAGE_GC_RETENTION`）避免与“已写入文件、尚未提交元数据”的并发上传竞争；必须大于一次上传的最大耗时。
 
@@ -114,6 +123,8 @@ api_keys(id PK, user_id FK→users, name, key_hash UNIQUE, key_prefix, scopes te
 blobs(hash PK bytea(32), size_bytes, stored_bytes, codec smallint, ref_count, created_at)
 files(id PK, owner_id FK→users, blob_hash FK→blobs, name, content_type, size_bytes, created_at, deleted_at)
 shares(id PK, file_id FK→files, owner_id FK→users, token_hash UNIQUE, token_prefix, expires_at, max_downloads, download_count, created_at, revoked_at)
+upload_sessions(id PK, owner_id FK→users, name, content_type, size_bytes, part_size, hash bytea NULL, status, file_id uuid, created_at, expires_at, completed_at)
+upload_parts(upload_id FK→upload_sessions, part_number, size_bytes, hash bytea, created_at, PK(upload_id, part_number))
 audit_events(id PK, created_at, actor_key_id, action, outcome, file_id, blob_hash, size_bytes, request_id, remote_addr, details)
 ```
 
@@ -127,7 +138,9 @@ audit_events(id PK, created_at, actor_key_id, action, outcome, file_id, blob_has
 
 | 场景 | 行为 |
 | --- | --- |
-| 上传中断/进程崩溃 | 临时文件残留（启动/CLI 清理）；不会产生半可见 Blob（原子 rename） |
+| 上传中断/进程崩溃 | 临时文件残留（启动/CLI 清理）；分片上传可从 `GET /uploads/{id}` 恢复，过期后 GC 清理；不会产生半可见 Blob（原子 rename） |
+| 分片完成时崩溃 | 会话停在 `completing`；若文件已注册，重试可补完状态；否则过期后由 GC 清理 |
+| 分片损坏/大小不符 | 完成时校验分片哈希与大小并返回 `400`，会话释放回 `active` 可重传 |
 | Blob 已写、元数据提交失败 | 物理孤儿文件，GC 回收；DB 无引用 |
 | 元数据提交成功、物理文件丢失 | 下载报错并记录 ERROR；再次上传同内容会自愈重写（`Stat` 检测缺失） |
 | 删除时物理文件删除失败 | 元数据已删；GC 回收孤儿文件 |

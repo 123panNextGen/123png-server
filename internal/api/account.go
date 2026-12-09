@@ -239,7 +239,7 @@ func (s *Server) handleRevokeMyKey(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFrom(r.Context())
-	limit, err := parseIntQuery(r, "limit", 100)
+	limit, err := parseIntQuery(r)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
 		return

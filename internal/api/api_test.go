@@ -35,6 +35,9 @@ type fakeService struct {
 	hashes    map[[32]byte]bool
 	blobSizes map[[32]byte]int64
 	shares    map[uuid.UUID]domain.Share
+	uploads   map[uuid.UUID]domain.UploadSession
+	upParts   map[uuid.UUID]map[int][]byte
+	upMeta    map[uuid.UUID]map[int]domain.UploadPart
 	max       int64
 	quota     int64
 }
@@ -46,6 +49,9 @@ func newFakeService(max int64) *fakeService {
 		hashes:    make(map[[32]byte]bool),
 		blobSizes: make(map[[32]byte]int64),
 		shares:    make(map[uuid.UUID]domain.Share),
+		uploads:   make(map[uuid.UUID]domain.UploadSession),
+		upParts:   make(map[uuid.UUID]map[int][]byte),
+		upMeta:    make(map[uuid.UUID]map[int]domain.UploadPart),
 		max:       max,
 	}
 }

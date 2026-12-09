@@ -74,12 +74,25 @@ type Storage struct {
 	AuditRetention time.Duration
 }
 
-// Upload holds upload content restrictions.
+// Upload holds upload content restrictions and multipart settings.
 type Upload struct {
 	// AllowedContentTypes is an optional allowlist. Entries are either exact
 	// media types (text/plain) or wildcards (image/*). Empty allows all.
 	AllowedContentTypes []string
+	// PartSize is the default multipart chunk size in bytes.
+	PartSize int64
+	// SessionTTL is how long an inactive multipart session can be resumed.
+	SessionTTL time.Duration
+	// MaxActive bounds concurrent active multipart sessions per user.
+	MaxActive int
 }
+
+// Multipart upload bounds.
+const (
+	MinUploadPartSize = 1 << 20  // 1 MiB
+	MaxUploadPartSize = 64 << 20 // 64 MiB
+	MaxUploadParts    = 10000
+)
 
 // Quota holds optional storage quotas. Zero means unlimited.
 type Quota struct {
@@ -168,6 +181,9 @@ func LoadFrom(lookup func(string) string) (Config, error) {
 
 	cfg.Upload = Upload{
 		AllowedContentTypes: l.list("UPLOAD_CONTENT_TYPE_ALLOWLIST"),
+		PartSize:            l.integer64("UPLOAD_PART_SIZE", 8<<20),
+		SessionTTL:          l.duration("UPLOAD_SESSION_TTL", 24*time.Hour),
+		MaxActive:           l.integer("UPLOAD_MAX_ACTIVE_SESSIONS", 20),
 	}
 	cfg.Quota = Quota{
 		MaxBytesPerKey:  l.integer64("QUOTA_MAX_BYTES_PER_KEY", 0),
@@ -262,6 +278,18 @@ func (c Config) Validate() error {
 		if err := validMediaTypePattern(ct); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if c.Upload.PartSize < MinUploadPartSize || c.Upload.PartSize > MaxUploadPartSize {
+		errs = append(errs, fmt.Errorf("UPLOAD_PART_SIZE must be between %d and %d bytes", MinUploadPartSize, MaxUploadPartSize))
+	}
+	if c.Upload.SessionTTL <= 0 {
+		errs = append(errs, errors.New("UPLOAD_SESSION_TTL must be positive"))
+	}
+	if c.Upload.MaxActive < 1 || c.Upload.MaxActive > 10000 {
+		errs = append(errs, errors.New("UPLOAD_MAX_ACTIVE_SESSIONS must be between 1 and 10000"))
+	}
+	if c.HTTP.MaxUploadBytes > c.Upload.PartSize*MaxUploadParts {
+		errs = append(errs, fmt.Errorf("MAX_UPLOAD_BYTES exceeds multipart capacity (%d parts × %d bytes)", MaxUploadParts, c.Upload.PartSize))
 	}
 	if c.Auth.RateLimitRPS < 0 || c.Auth.RateLimitBurst < 0 {
 		errs = append(errs, errors.New("AUTH_RATE_LIMIT_* must not be negative"))

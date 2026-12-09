@@ -8,7 +8,7 @@
 | --- | --- |
 | `lint` | `golangci-lint`（配置见 `.golangci.yml`，含 `gosec`、`errorlint`、`revive` 等） |
 | `test` | `go mod verify`、构建、`go vet`、`go test -race -cover`；使用 PostgreSQL 17 service 运行集成测试。API 包内的契约测试会校验 OpenAPI 与路由是否一致 |
-| `e2e` | 构建二进制 → `admin migrate` → 创建 Key → 启动服务 → `scripts/smoke.sh`（注册/登录/自助 Key/上传/去重/Range/秒传/分享/回收站/恢复/purge） |
+| `e2e` | 构建二进制 → `admin migrate` → 创建 Key → 启动服务 → `scripts/smoke.sh`（注册/登录/自助 Key/上传/去重/分片上传/秒传/分享/回收站/恢复/purge） |
 | `vuln` | `govulncheck ./...` 扫描已知漏洞 |
 | `docker` | 构建镜像（不推送），使用 BuildKit 缓存 |
 

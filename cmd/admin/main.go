@@ -26,6 +26,7 @@ import (
 	"github.com/123panNextGen/123png-server/internal/logging"
 	"github.com/123panNextGen/123png-server/internal/service"
 	"github.com/123panNextGen/123png-server/internal/storage/blob"
+	partstore "github.com/123panNextGen/123png-server/internal/storage/upload"
 	"github.com/123panNextGen/123png-server/internal/store/postgres"
 	"github.com/123panNextGen/123png-server/internal/version"
 )
@@ -524,10 +525,18 @@ func cmdGC(args []string) error {
 		return err
 	}
 	defer closeFn()
+	parts, err := partstore.New(e.cfg.Storage.Dir, e.cfg.Storage.Fsync)
+	if err != nil {
+		return err
+	}
 	svc, err := service.New(service.Options{
 		Repository:          e.repo,
 		Blobs:               e.store,
 		Spooler:             e.store,
+		Parts:               parts,
+		PartSize:            e.cfg.Upload.PartSize,
+		UploadTTL:           e.cfg.Upload.SessionTTL,
+		MaxActiveUploads:    e.cfg.Upload.MaxActive,
 		MaxUploadBytes:      e.cfg.HTTP.MaxUploadBytes,
 		Logger:              e.log,
 		QuotaBytesPerKey:    e.cfg.Quota.MaxBytesPerKey,
@@ -550,9 +559,9 @@ func cmdGC(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("dry_run=%v skipped=%v trash_purged=%d blob_rows_deleted=%d blob_files_deleted=%d orphan_files=%d orphan_files_deleted=%d audit_pruned=%d\n",
+	fmt.Printf("dry_run=%v skipped=%v trash_purged=%d blob_rows_deleted=%d blob_files_deleted=%d orphan_files=%d orphan_files_deleted=%d uploads_deleted=%d audit_pruned=%d\n",
 		report.DryRun, report.Skipped, report.TrashPurged, report.BlobRowsDeleted, report.BlobFilesDeleted,
-		report.OrphanFilesFound, report.OrphanFilesDelete, report.AuditPruned)
+		report.OrphanFilesFound, report.OrphanFilesDelete, report.UploadsDeleted, report.AuditPruned)
 	return nil
 }
 

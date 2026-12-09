@@ -23,6 +23,7 @@ import (
 	"github.com/123panNextGen/123png-server/internal/ratelimit"
 	"github.com/123panNextGen/123png-server/internal/service"
 	"github.com/123panNextGen/123png-server/internal/storage/blob"
+	partstore "github.com/123panNextGen/123png-server/internal/storage/upload"
 	"github.com/123panNextGen/123png-server/internal/store/postgres"
 	"github.com/123panNextGen/123png-server/internal/version"
 )
@@ -75,6 +76,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("init blob store: %w", err)
 	}
+	uploadStore, err := partstore.New(cfg.Storage.Dir, cfg.Storage.Fsync)
+	if err != nil {
+		return fmt.Errorf("init upload store: %w", err)
+	}
 	if removed, err := store.CleanTmp(24 * time.Hour); err != nil {
 		logger.Warn("clean stale temp files failed", "error", err)
 	} else if removed > 0 {
@@ -87,6 +92,10 @@ func run() error {
 		Repository:          repo,
 		Blobs:               store,
 		Spooler:             store,
+		Parts:               uploadStore,
+		PartSize:            cfg.Upload.PartSize,
+		UploadTTL:           cfg.Upload.SessionTTL,
+		MaxActiveUploads:    cfg.Upload.MaxActive,
 		MaxUploadBytes:      cfg.HTTP.MaxUploadBytes,
 		Logger:              logger,
 		Metrics:             registry,

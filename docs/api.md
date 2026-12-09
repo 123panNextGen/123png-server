@@ -114,11 +114,12 @@ PATCH /api/v1/admin/users/{id}   {"status":"disabled"}   # 或 {"is_admin":true}
 | 401 | `unauthorized` | 缺少或无效凭证 |
 | 401 | `invalid_credentials` | 用户名/邮箱或密码错误 |
 | 403 | `forbidden` | 缺少作用域、非所有者、账户被禁用或注册已关闭 |
-| 404 | `not_found` | 文件/内容/路由不存在（含不在回收站中的文件） |
-| 409 | `conflict` | `X-File-Id`/`file_id` 已存在但内容/所有者不同，或文件在回收站 |
-| 413 | `too_large` | 请求体超过 `MAX_UPLOAD_BYTES` |
+| 404 | `not_found` | 文件/内容/上传会话/路由不存在（含不在回收站中的文件或非所有者的上传会话） |
+| 409 | `conflict` | `X-File-Id`/`file_id` 已存在但内容/所有者不同，文件在回收站，或分片会话已完成/中止/正在完成 |
+| 410 | `gone` | 分片会话已过期；分享链接过期/撤销/次数耗尽 |
+| 413 | `too_large` | 请求体超过 `MAX_UPLOAD_BYTES` 或分片大小 |
 | 416 | `range_not_satisfiable` | `Range` 无法满足（响应含 `Content-Range: bytes */<size>`） |
-| 429 | `rate_limited` | 超出 Key 限流 |
+| 429 | `rate_limited` | 超出用户限流 |
 | 500 | `internal` | 内部错误（详情仅记录在服务端日志） |
 | 504 | `timeout` | 请求超时 |
 | 507 | `quota_exceeded` | 超出用户或全局配额 |
@@ -169,6 +170,69 @@ curl -i -X POST http://127.0.0.1:8080/api/v1/files \
   -H "X-File-Name: hello.txt" \
   -H "Content-Type: text/plain" \
   --data-binary @hello.txt
+```
+
+## 分片 / 断点续传
+
+适合大文件与不稳定网络。服务端保存会话元数据与已上传分片，客户端可在重连后查询已收分片并只补传缺失部分。
+
+### 创建会话
+
+```
+POST /api/v1/uploads
+Content-Type: application/json
+
+{"name":"big.bin","content_type":"application/octet-stream","size":10485760,"hash":"<可选 sha256>","part_size":8388608}
+```
+
+- `size` 必填且必须精确；`part_size` 可选（1MiB–64MiB，默认 `UPLOAD_PART_SIZE`）。
+- `201` 返回会话（`Location: /api/v1/uploads/{id}`），包含 `part_size`、`parts_total`、`expires_at`。
+- 分片编号从 `1` 开始；除最后一片外，每片必须**恰好** `part_size` 字节，最后一片为剩余字节。
+- `hash` 可选；声明后在完成时强制校验。
+- 每用户同时活跃会话上限 `UPLOAD_MAX_ACTIVE_SESSIONS`（默认 20），超出返回 `507`。
+
+### 上传分片
+
+```
+PUT /api/v1/uploads/{id}/parts/{part}
+Content-Type: application/octet-stream
+<原始分片字节>
+```
+
+- `200` 返回 `part_number`、`size`、`hash`、`etag`。
+- 重复上传同一分片会原子替换（幂等），可用于重试。
+- 分片大小不符返回 `400`；过大返回 `413`；会话过期返回 `410`；已完成/中止返回 `409`。
+
+### 查询与续传
+
+```
+GET /api/v1/uploads/{id}
+GET /api/v1/uploads?limit=100
+```
+
+- 详情返回 `uploaded_bytes` 和已收到的 `parts`；客户端据 `parts_total` 补传缺失编号。
+- 列表只返回未完成且未过期的会话。
+- 需要会话所有者或 `admin`。
+
+### 完成 / 中止
+
+```
+POST   /api/v1/uploads/{id}/complete   # 可带 {"hash":"..."}，也可空 body
+DELETE /api/v1/uploads/{id}            # 中止并删除分片，204
+```
+
+- 完成时服务端校验所有分片齐全、大小与 SHA-256，再流式组装为 Blob；`201` 返回与普通上传相同的文件对象，`200` 表示重复完成（幂等）。
+- 完成时重新检查配额；`507` 时保留会话，可调整后重试。
+- 中止已完成会话返回 `409`。
+- 会话过期后 GC 会删除分片；过期会话不能续传或完成。
+
+```bash
+# 创建 → 上传 → 完成
+curl -sS -X POST "$BASE/api/v1/uploads" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"name":"big.bin","size":10485760}'
+curl -sS -X PUT "$BASE/api/v1/uploads/$ID/parts/1" -H "$AUTH" \
+  --data-binary @part1.bin
+curl -sS -X POST "$BASE/api/v1/uploads/$ID/complete" -H "$AUTH"
 ```
 
 ## 秒传

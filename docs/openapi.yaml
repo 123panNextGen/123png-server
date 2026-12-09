@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 123png-server API
-  version: 0.3.0
+  version: 0.5.0
   description: |
     新一代云端存储服务端 API。
 
@@ -19,6 +19,7 @@ security:
   - apiKeyAuth: []
 tags:
   - name: files
+  - name: uploads
   - name: shares
   - name: account
   - name: admin
@@ -290,6 +291,180 @@ paths:
                 $ref: "#/components/schemas/Whoami"
         "401":
           $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/uploads:
+    get:
+      tags: [uploads]
+      summary: List active resumable upload sessions
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Active upload sessions for the caller
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadSessionList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      tags: [uploads]
+      summary: Create a resumable multipart upload session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateUploadRequest"
+      responses:
+        "201":
+          description: Upload session created
+          headers:
+            Location:
+              description: Upload session path
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadSession"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+        "507":
+          $ref: "#/components/responses/QuotaExceeded"
+
+  /api/v1/uploads/{id}:
+    get:
+      tags: [uploads]
+      summary: Get an upload session and the parts received so far
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Upload session state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadSession"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      tags: [uploads]
+      summary: Abort an upload session and delete staged parts
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "204":
+          description: Aborted (idempotent)
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/uploads/{id}/parts/{part}:
+    put:
+      tags: [uploads]
+      summary: Upload or replace one part
+      description: |
+        Part numbers start at 1. Every non-final part must be exactly
+        `part_size` bytes; the final part is the remainder. Re-uploading a part
+        is idempotent.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - name: part
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10000
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Part stored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadPart"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "410":
+          $ref: "#/components/responses/Gone"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+
+  /api/v1/uploads/{id}/complete:
+    post:
+      tags: [uploads]
+      summary: Assemble parts and create the file
+      description: |
+        All parts must be present. The assembled content hash is verified when
+        the session declared one. Completion is idempotent: repeating the call
+        returns the already-created file.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompleteUploadRequest"
+      responses:
+        "201":
+          description: File created
+          headers:
+            Location:
+              description: File resource path
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/File"
+        "200":
+          description: Upload already completed (idempotent)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/File"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "410":
+          $ref: "#/components/responses/Gone"
+        "507":
+          $ref: "#/components/responses/QuotaExceeded"
 
   /api/v1/files:
     get:
@@ -832,6 +1007,14 @@ components:
       description: API key header alternative to Authorization.
 
   parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      description: Resource UUID.
+      schema:
+        type: string
+        format: uuid
     FileID:
       name: id
       in: path
@@ -914,6 +1097,12 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
+    Gone:
+      description: The resource existed but expired or was aborted
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
     QuotaExceeded:
       description: Per-key or global storage quota exceeded
       content:
@@ -922,6 +1111,109 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
   schemas:
+    UploadPart:
+      type: object
+      required: [part_number, size, hash, etag, created_at]
+      properties:
+        part_number:
+          type: integer
+        size:
+          type: integer
+          format: int64
+        hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        etag:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    UploadSession:
+      type: object
+      required: [id, name, content_type, size, part_size, parts_total, status, created_at, expires_at, uploaded_bytes]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        content_type:
+          type: string
+        size:
+          type: integer
+          format: int64
+        part_size:
+          type: integer
+          format: int64
+        parts_total:
+          type: integer
+        hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: Optional declared hash of the complete content.
+        status:
+          type: string
+          enum: [active, completing, completed, aborted]
+        file_id:
+          type: string
+          format: uuid
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+        uploaded_bytes:
+          type: integer
+          format: int64
+        parts:
+          type: array
+          items:
+            $ref: "#/components/schemas/UploadPart"
+    UploadSessionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/UploadSession"
+    CreateUploadRequest:
+      type: object
+      required: [name, size]
+      properties:
+        name:
+          type: string
+          maxLength: 255
+        content_type:
+          type: string
+        size:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Exact plaintext size; must be known up front.
+        hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: Optional expected SHA-256 of the complete content.
+        part_size:
+          type: integer
+          format: int64
+          minimum: 1048576
+          maximum: 67108864
+          description: Optional chunk size (1-64 MiB); defaults to UPLOAD_PART_SIZE.
+    CompleteUploadRequest:
+      type: object
+      properties:
+        hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: Optional expected hash; must match the session hash if declared.
     File:
       type: object
       required: [id, name, content_type, size, hash, etag, created_at]
