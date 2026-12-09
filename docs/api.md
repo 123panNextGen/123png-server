@@ -9,7 +9,7 @@ Base path: `/api/v1`。除健康检查、指标、注册/登录和分享下载�
 | 凭证 | 格式 | 说明 |
 | --- | --- | --- |
 | 登录会话 | `ses_` + 43 字符 | 注册/登录返回，默认 30 天；可登出撤销 |
-| API Key | `pnk_` + 43 字符 | 编程访问；用户通过 `/api/v1/me/api-keys` 自助创建/撤销 |
+| API Key | `pnk_` + 43 字符 | 编程访问；支持可选过期时间与原子轮换，用户通过 `/api/v1/me/api-keys` 自助管理 |
 
 - 作用域：`read`（读元数据/内容）、`write`（上传/删除/恢复/分享）、`admin`（跨用户访问、用户管理、全局 hash 预检）。
 - 会话的作用域固定为 `read`+`write`，管理员用户的会话额外拥有 `admin`。
@@ -70,12 +70,17 @@ GET /api/v1/me
 
 ```
 GET    /api/v1/me/api-keys
-POST   /api/v1/me/api-keys   {"name":"ci","scopes":["read","write"]}
+POST   /api/v1/me/api-keys                     {"name":"ci","scopes":["read","write"],"expires_in_seconds":2592000}
+POST   /api/v1/me/api-keys/{id}/rotate         {"expires_in_seconds":2592000}
 DELETE /api/v1/me/api-keys/{id}
 ```
 
 - `POST` 返回 `201`：`{"key":{…},"token":"pnk_…"}`；令牌**只返回一次**。
-- 列表只返回前缀/作用域/状态，不返回令牌；撤销立即生效（同时失效鉴权缓存）。
+- `expires_in_seconds` 可选：`0`/省略表示永不过期，最大 10 年；到期后鉴权返回 `401`（`ErrKeyExpired`）。
+- 轮换：`POST .../{id}/rotate` 原子地创建同名称/同作用域的新 Key 并撤销旧 Key，返回新令牌；旧令牌立即失效（同时清空鉴权缓存）。
+  - 省略 `expires_in_seconds` 时沿用旧 Key 的到期策略；显式 `0` 表示改为永不过期。
+  - 已撤销/不属于当前用户的 Key 返回 `404`。
+- 列表返回 `expires_at`（可能为空），不返回令牌；撤销立即生效。
 - 只有管理员凭证可创建 `admin` 作用域 Key。
 
 ### 管理员用户管理

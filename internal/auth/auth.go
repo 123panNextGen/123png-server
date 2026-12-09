@@ -96,7 +96,14 @@ type Key struct {
 	Prefix     string
 	Scopes     []Scope
 	CreatedAt  time.Time
-	RevokedAt  *time.Time
+	// ExpiresAt is the optional key deadline; nil means no expiry.
+	ExpiresAt *time.Time
+	RevokedAt *time.Time
+}
+
+// Expired reports whether the key is past its deadline at now.
+func (k Key) Expired(now time.Time) bool {
+	return k.ExpiresAt != nil && !now.Before(*k.ExpiresAt)
 }
 
 // Principal converts a key record into a principal.
@@ -120,6 +127,7 @@ func (k Key) Principal() Principal {
 var (
 	ErrKeyNotFound     = errors.New("api key not found")
 	ErrKeyRevoked      = errors.New("api key revoked")
+	ErrKeyExpired      = errors.New("api key expired")
 	ErrSessionInvalid  = errors.New("session invalid")
 	ErrSessionNotFound = errors.New("session not found")
 )

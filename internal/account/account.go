@@ -33,6 +33,8 @@ const (
 	DefaultBcryptCost = 12
 	MinBcryptCost     = 4
 	MaxBcryptCost     = 16
+	// MaxAPIKeyLifetime bounds explicit key expiry (10 years).
+	MaxAPIKeyLifetime = 10 * 365 * 24 * time.Hour
 )
 
 var usernameRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$`)
@@ -54,8 +56,10 @@ type Repository interface {
 	RevokeUserSessions(ctx context.Context, userID uuid.UUID, now time.Time) (int64, error)
 
 	CreateAPIKey(ctx context.Context, key auth.Key) error
+	GetAPIKeyForUser(ctx context.Context, id, userID uuid.UUID) (auth.Key, error)
 	ListAPIKeysByUser(ctx context.Context, userID uuid.UUID) ([]auth.Key, error)
 	RevokeAPIKeyForUser(ctx context.Context, id, userID uuid.UUID) (bool, [32]byte, error)
+	RotateAPIKeyForUser(ctx context.Context, oldID, userID uuid.UUID, key auth.Key, now time.Time) ([32]byte, error)
 
 	RecordAudit(ctx context.Context, ev domain.AuditEvent) error
 }
@@ -298,6 +302,8 @@ type CreateAPIKeyRequest struct {
 	Principal auth.Principal
 	Name      string
 	Scopes    []auth.Scope
+	// ExpiresIn optionally sets a lifetime; zero means no expiry.
+	ExpiresIn time.Duration
 }
 
 // CreateAPIKey issues a new API key for the authenticated user.
@@ -331,6 +337,11 @@ func (s *Service) CreateAPIKey(ctx context.Context, req CreateAPIKeyRequest) (au
 	if err != nil {
 		return auth.Key{}, "", err
 	}
+	now := s.now().UTC()
+	expires, err := apiKeyExpiry(now, req.ExpiresIn)
+	if err != nil {
+		return auth.Key{}, "", err
+	}
 	key := auth.Key{
 		ID:        s.newID(),
 		UserID:    req.Principal.UserID,
@@ -338,7 +349,8 @@ func (s *Service) CreateAPIKey(ctx context.Context, req CreateAPIKeyRequest) (au
 		Hash:      hash,
 		Prefix:    prefix,
 		Scopes:    clean,
-		CreatedAt: s.now().UTC(),
+		CreatedAt: now,
+		ExpiresAt: expires,
 	}
 	if err := s.repo.CreateAPIKey(ctx, key); err != nil {
 		return auth.Key{}, "", err
@@ -348,6 +360,74 @@ func (s *Service) CreateAPIKey(ctx context.Context, req CreateAPIKeyRequest) (au
 	}
 	s.audit(ctx, req.Principal, domain.ActionKeyCreate, "success")
 	return key, token, nil
+}
+
+// RotateAPIKeyRequest asks to replace one key with a newly generated one.
+type RotateAPIKeyRequest struct {
+	Principal auth.Principal
+	ID        uuid.UUID
+	// ExpiresIn nil preserves the old key's expiry policy. A non-nil zero
+	// removes expiry; a positive value sets a new lifetime.
+	ExpiresIn *time.Duration
+}
+
+// RotateAPIKey atomically issues a replacement key and revokes the old one.
+// The old hash is evicted from the auth cache so it stops working immediately.
+func (s *Service) RotateAPIKey(ctx context.Context, req RotateAPIKeyRequest) (auth.Key, string, error) {
+	if req.Principal.UserID == uuid.Nil {
+		return auth.Key{}, "", fmt.Errorf("%w: user is required", domain.ErrForbidden)
+	}
+	old, err := s.repo.GetAPIKeyForUser(ctx, req.ID, req.Principal.UserID)
+	if err != nil {
+		return auth.Key{}, "", err
+	}
+	if old.RevokedAt != nil {
+		return auth.Key{}, "", domain.ErrNotFound
+	}
+	now := s.now().UTC()
+	expires := old.ExpiresAt
+	if req.ExpiresIn != nil {
+		expires, err = apiKeyExpiry(now, *req.ExpiresIn)
+		if err != nil {
+			return auth.Key{}, "", err
+		}
+	} else if expires != nil && !now.Before(*expires) {
+		return auth.Key{}, "", fmt.Errorf("%w: key already expired; provide a new expiry", domain.ErrInvalid)
+	}
+	token, hash, prefix, err := auth.GenerateToken()
+	if err != nil {
+		return auth.Key{}, "", err
+	}
+	key := auth.Key{
+		ID: s.newID(), UserID: old.UserID, Name: old.Name, Hash: hash, Prefix: prefix,
+		Scopes: old.Scopes, CreatedAt: now, ExpiresAt: expires,
+	}
+	oldHash, err := s.repo.RotateAPIKeyForUser(ctx, old.ID, req.Principal.UserID, key, now)
+	if err != nil {
+		return auth.Key{}, "", err
+	}
+	if s.invalidate != nil {
+		s.invalidate(oldHash)
+	}
+	if s.keysCreated != nil {
+		s.keysCreated.Inc()
+	}
+	s.audit(ctx, req.Principal, domain.ActionKeyRotate, "success")
+	return key, token, nil
+}
+
+func apiKeyExpiry(now time.Time, lifetime time.Duration) (*time.Time, error) {
+	if lifetime < 0 {
+		return nil, fmt.Errorf("%w: expiry must not be negative", domain.ErrInvalid)
+	}
+	if lifetime > MaxAPIKeyLifetime {
+		return nil, fmt.Errorf("%w: expiry exceeds the maximum of %s", domain.ErrInvalid, MaxAPIKeyLifetime)
+	}
+	if lifetime == 0 {
+		return nil, nil
+	}
+	t := now.Add(lifetime)
+	return &t, nil
 }
 
 // ListAPIKeys lists the authenticated user's API keys.

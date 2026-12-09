@@ -59,6 +59,7 @@ type AccountService interface {
 	CreateAPIKey(ctx context.Context, req account.CreateAPIKeyRequest) (auth.Key, string, error)
 	ListAPIKeys(ctx context.Context, p auth.Principal) ([]auth.Key, error)
 	RevokeAPIKey(ctx context.Context, p auth.Principal, id uuid.UUID) error
+	RotateAPIKey(ctx context.Context, req account.RotateAPIKeyRequest) (auth.Key, string, error)
 	ListUsers(ctx context.Context, p auth.Principal, limit int) ([]domain.User, error)
 	UpdateUser(ctx context.Context, p auth.Principal, id uuid.UUID, params account.UpdateUserParams) (domain.User, error)
 }
@@ -140,6 +141,7 @@ func New(opts Options) (*Server, error) {
 	register("GET /api/v1/me/api-keys", s.require(auth.ScopeRead, s.handleListMyKeys))
 	register("POST /api/v1/me/api-keys", s.require(auth.ScopeWrite, s.handleCreateMyKey))
 	register("DELETE /api/v1/me/api-keys/{id}", s.require(auth.ScopeWrite, s.handleRevokeMyKey))
+	register("POST /api/v1/me/api-keys/{id}/rotate", s.require(auth.ScopeWrite, s.handleRotateMyKey))
 	register("GET /api/v1/admin/users", s.require(auth.ScopeAdmin, s.handleAdminListUsers))
 	register("PATCH /api/v1/admin/users/{id}", s.require(auth.ScopeAdmin, s.handleAdminUpdateUser))
 	register("GET /healthz", s.handleHealth)

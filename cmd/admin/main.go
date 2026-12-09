@@ -58,6 +58,8 @@ func main() {
 		err = cmdListKeys(args)
 	case "revoke-key":
 		err = cmdRevokeKey(args)
+	case "rotate-key":
+		err = cmdRotateKey(args)
 	case "gc":
 		err = cmdGC(args)
 	case "stats":
@@ -95,6 +97,7 @@ Commands:
   create-key             Create an API key (token is printed once)
   list-keys              List API keys
   revoke-key             Revoke an API key
+  rotate-key             Replace a key (old key is revoked)
   gc                     Garbage collect unreferenced blobs
   stats                  Show storage statistics
   audit                  Show recent audit events
@@ -179,6 +182,7 @@ func cmdCreateKey(args []string) error {
 	name := fs.String("name", "", "human readable key name (required)")
 	scopesRaw := fs.String("scopes", "read,write", "comma separated scopes: read,write,admin")
 	userRef := fs.String("user", "", "user id or username to attach the key to (default: create a machine user)")
+	expiresIn := fs.Duration("expires-in", 0, "key lifetime (0 = never expires, max 10 years)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -191,6 +195,9 @@ func cmdCreateKey(args []string) error {
 	scopes, err := auth.ParseScopes(*scopesRaw)
 	if err != nil {
 		return err
+	}
+	if *expiresIn < 0 || *expiresIn > account.MaxAPIKeyLifetime {
+		return fmt.Errorf("-expires-in must be between 0 and %s", account.MaxAPIKeyLifetime)
 	}
 	token, hash, prefix, err := auth.GenerateToken()
 	if err != nil {
@@ -227,6 +234,12 @@ func cmdCreateKey(args []string) error {
 			return fmt.Errorf("user %s is not an administrator; cannot grant the admin scope", user.Username)
 		}
 	}
+	now := time.Now().UTC()
+	var expiresAt *time.Time
+	if *expiresIn > 0 {
+		t := now.Add(*expiresIn)
+		expiresAt = &t
+	}
 	key := auth.Key{
 		ID:        uuid.New(),
 		UserID:    user.ID,
@@ -234,13 +247,18 @@ func cmdCreateKey(args []string) error {
 		Hash:      hash,
 		Prefix:    prefix,
 		Scopes:    scopes,
-		CreatedAt: time.Now().UTC(),
+		CreatedAt: now,
+		ExpiresAt: expiresAt,
 	}
 	if err := e.repo.CreateAPIKey(ctx, key); err != nil {
 		return err
 	}
-	fmt.Printf("id:     %s\nuser:   %s (%s)\nname:   %s\nscopes: %s\nprefix: %s\ntoken:  %s\n\nStore the token now: it cannot be retrieved later.\n",
-		key.ID, user.Username, user.ID, key.Name, *scopesRaw, key.Prefix, token)
+	expires := "never"
+	if key.ExpiresAt != nil {
+		expires = key.ExpiresAt.Format(time.RFC3339)
+	}
+	fmt.Printf("id:      %s\nuser:    %s (%s)\nname:    %s\nscopes:  %s\nprefix:  %s\nexpires: %s\ntoken:   %s\n\nStore the token now: it cannot be retrieved later.\n",
+		key.ID, user.Username, user.ID, key.Name, *scopesRaw, key.Prefix, expires, token)
 	return nil
 }
 
@@ -467,15 +485,23 @@ func cmdListKeys(args []string) error {
 	if err != nil {
 		return err
 	}
+	now := time.Now()
 	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "ID\tUSER\tNAME\tPREFIX\tSCOPES\tCREATED\tSTATUS")
+	_, _ = fmt.Fprintln(tw, "ID\tUSER\tNAME\tPREFIX\tSCOPES\tCREATED\tEXPIRES\tSTATUS")
 	for _, k := range keys {
 		status := "active"
-		if k.RevokedAt != nil {
+		switch {
+		case k.RevokedAt != nil:
 			status = "revoked"
+		case k.Expired(now):
+			status = "expired"
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\t%s\t%s\n",
-			k.ID, k.Username, k.Name, k.Prefix, k.Scopes, k.CreatedAt.Format(time.RFC3339), status)
+		expires := "never"
+		if k.ExpiresAt != nil {
+			expires = k.ExpiresAt.Format(time.RFC3339)
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\t%s\t%s\t%s\n",
+			k.ID, k.Username, k.Name, k.Prefix, k.Scopes, k.CreatedAt.Format(time.RFC3339), expires, status)
 	}
 	return tw.Flush()
 }
@@ -505,6 +531,69 @@ func cmdRevokeKey(args []string) error {
 		return fmt.Errorf("key %s not found or already revoked", id)
 	}
 	fmt.Println("revoked", id)
+	return nil
+}
+
+func cmdRotateKey(args []string) error {
+	fs := flags("rotate-key")
+	idRaw := fs.String("id", "", "api key id to replace (required)")
+	expiresIn := fs.Duration("expires-in", -1, "new lifetime (-1 preserves the old expiry, 0 = never expires)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	id, err := uuid.Parse(*idRaw)
+	if err != nil {
+		return fmt.Errorf("invalid -id: %w", err)
+	}
+	if *expiresIn < -1 || *expiresIn > account.MaxAPIKeyLifetime {
+		return fmt.Errorf("-expires-in must be between -1 and %s", account.MaxAPIKeyLifetime)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	e, closeFn, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	keys, err := e.repo.ListAPIKeys(ctx)
+	if err != nil {
+		return err
+	}
+	var old *auth.Key
+	for i := range keys {
+		if keys[i].ID == id {
+			old = &keys[i]
+			break
+		}
+	}
+	if old == nil {
+		return fmt.Errorf("key %s not found", id)
+	}
+	if old.RevokedAt != nil {
+		return fmt.Errorf("key %s is already revoked", id)
+	}
+	svc, err := accountService(e)
+	if err != nil {
+		return err
+	}
+	var expiresPtr *time.Duration
+	if *expiresIn >= 0 {
+		d := *expiresIn
+		expiresPtr = &d
+	}
+	key, token, err := svc.RotateAPIKey(ctx, account.RotateAPIKeyRequest{
+		Principal: auth.Principal{UserID: old.UserID, Username: old.Username, Name: old.Username},
+		ID:        id, ExpiresIn: expiresPtr,
+	})
+	if err != nil {
+		return err
+	}
+	expires := "never"
+	if key.ExpiresAt != nil {
+		expires = key.ExpiresAt.Format(time.RFC3339)
+	}
+	fmt.Printf("old_id:  %s\nid:      %s\nname:    %s\nscopes:  %v\nexpires: %s\ntoken:   %s\n",
+		old.ID, key.ID, key.Name, key.Scopes, expires, token)
 	return nil
 }
 

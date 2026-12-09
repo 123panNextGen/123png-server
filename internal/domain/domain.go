@@ -104,6 +104,7 @@ const (
 	ActionUserStatus    = "user.status"
 	ActionKeyCreate     = "key.create"
 	ActionKeyRevoke     = "key.revoke"
+	ActionKeyRotate     = "key.rotate"
 )
 
 // Share is a signed public link to a file. Only the hash of the bearer token

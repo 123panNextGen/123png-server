@@ -180,6 +180,30 @@ func (r *fakeRepo) CreateAPIKey(_ context.Context, key auth.Key) error {
 	return nil
 }
 
+func (r *fakeRepo) GetAPIKeyForUser(_ context.Context, id, userID uuid.UUID) (auth.Key, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	k, ok := r.keys[id]
+	if !ok || k.UserID != userID {
+		return auth.Key{}, domain.ErrNotFound
+	}
+	return k, nil
+}
+
+func (r *fakeRepo) RotateAPIKeyForUser(_ context.Context, oldID, userID uuid.UUID, key auth.Key, now time.Time) ([32]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	old, ok := r.keys[oldID]
+	if !ok || old.UserID != userID || old.RevokedAt != nil {
+		return [32]byte{}, domain.ErrNotFound
+	}
+	revoked := now
+	old.RevokedAt = &revoked
+	r.keys[oldID] = old
+	r.keys[key.ID] = key
+	return old.Hash, nil
+}
+
 func (r *fakeRepo) ListAPIKeysByUser(_ context.Context, userID uuid.UUID) ([]auth.Key, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -435,4 +459,61 @@ func mustRegister(t *testing.T, svc *Service, username string) AuthResult {
 		t.Fatalf("register %s: %v", username, err)
 	}
 	return res
+}
+
+func TestAPIKeyExpiryAndRotation(t *testing.T) {
+	t.Parallel()
+	svc := testService(t, true)
+	ctx := context.Background()
+	res, err := svc.Register(ctx, RegisterRequest{Username: "expiry", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := auth.Principal{UserID: res.User.ID, Username: res.User.Username, Scopes: map[auth.Scope]bool{auth.ScopeRead: true, auth.ScopeWrite: true}}
+	key, _, err := svc.CreateAPIKey(ctx, CreateAPIKeyRequest{Principal: p, Name: "short", ExpiresIn: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key.ExpiresAt == nil || time.Until(*key.ExpiresAt) > time.Hour || time.Until(*key.ExpiresAt) < 55*time.Minute {
+		t.Fatalf("expiry = %v", key.ExpiresAt)
+	}
+	if _, _, err := svc.CreateAPIKey(ctx, CreateAPIKeyRequest{Principal: p, Name: "bad", ExpiresIn: -time.Second}); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("negative expiry = %v", err)
+	}
+	if _, _, err := svc.CreateAPIKey(ctx, CreateAPIKeyRequest{Principal: p, Name: "long", ExpiresIn: MaxAPIKeyLifetime + time.Second}); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("too long expiry = %v", err)
+	}
+
+	rotated, token, err := svc.RotateAPIKey(ctx, RotateAPIKeyRequest{Principal: p, ID: key.ID})
+	if err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	if rotated.ID == key.ID || rotated.ExpiresAt == nil || !rotated.ExpiresAt.Equal(*key.ExpiresAt) {
+		t.Fatalf("rotated = %+v", rotated)
+	}
+	keys, err := svc.ListAPIKeys(ctx, p)
+	if err != nil || len(keys) != 2 {
+		t.Fatalf("keys after rotate = %d, %v", len(keys), err)
+	}
+	old, _ := svc.repo.GetAPIKeyForUser(ctx, key.ID, p.UserID)
+	if old.RevokedAt == nil {
+		t.Fatal("old key was not revoked")
+	}
+	if !strings.HasPrefix(token, auth.TokenPrefix) {
+		t.Fatalf("new token = %q", token)
+	}
+
+	// Explicit zero removes expiry.
+	noExpiry := time.Duration(0)
+	permanent, _, err := svc.RotateAPIKey(ctx, RotateAPIKeyRequest{Principal: p, ID: rotated.ID, ExpiresIn: &noExpiry})
+	if err != nil || permanent.ExpiresAt != nil {
+		t.Fatalf("permanent rotation = %+v, %v", permanent, err)
+	}
+	if _, _, err := svc.RotateAPIKey(ctx, RotateAPIKeyRequest{Principal: p, ID: key.ID}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("rotate revoked key = %v", err)
+	}
+	other := auth.Principal{UserID: uuid.New(), Scopes: p.Scopes}
+	if _, _, err := svc.RotateAPIKey(ctx, RotateAPIKeyRequest{Principal: other, ID: permanent.ID}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("foreign rotate = %v", err)
+	}
 }

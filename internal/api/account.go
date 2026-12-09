@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -40,6 +41,7 @@ type apiKeyResponse struct {
 	KeyPrefix string     `json:"key_prefix"`
 	Scopes    []string   `json:"scopes"`
 	CreatedAt time.Time  `json:"created_at"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
 }
 
@@ -82,7 +84,11 @@ func toAPIKeyResponse(k auth.Key) apiKeyResponse {
 	for _, sc := range k.Scopes {
 		scopes = append(scopes, string(sc))
 	}
-	var revoked *time.Time
+	var expires, revoked *time.Time
+	if k.ExpiresAt != nil {
+		t := k.ExpiresAt.UTC()
+		expires = &t
+	}
 	if k.RevokedAt != nil {
 		t := k.RevokedAt.UTC()
 		revoked = &t
@@ -94,6 +100,7 @@ func toAPIKeyResponse(k auth.Key) apiKeyResponse {
 		KeyPrefix: k.Prefix,
 		Scopes:    scopes,
 		CreatedAt: k.CreatedAt.UTC(),
+		ExpiresAt: expires,
 		RevokedAt: revoked,
 	}
 }
@@ -192,8 +199,9 @@ func (s *Server) handleListMyKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 type createAPIKeyRequest struct {
-	Name   string   `json:"name"`
-	Scopes []string `json:"scopes"`
+	Name             string   `json:"name"`
+	Scopes           []string `json:"scopes"`
+	ExpiresInSeconds *int64   `json:"expires_in_seconds"`
 }
 
 func (s *Server) handleCreateMyKey(w http.ResponseWriter, r *http.Request) {
@@ -211,10 +219,16 @@ func (s *Server) handleCreateMyKey(w http.ResponseWriter, r *http.Request) {
 		}
 		scopes = append(scopes, sc)
 	}
+	expiresIn, err := parseKeyLifetime(req.ExpiresInSeconds)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	key, token, err := s.accounts.CreateAPIKey(r.Context(), account.CreateAPIKeyRequest{
 		Principal: p,
 		Name:      req.Name,
 		Scopes:    scopes,
+		ExpiresIn: expiresIn,
 	})
 	if err != nil {
 		s.fail(w, r, err)
@@ -235,6 +249,54 @@ func (s *Server) handleRevokeMyKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+type rotateAPIKeyRequest struct {
+	ExpiresInSeconds *int64 `json:"expires_in_seconds"`
+}
+
+func (s *Server) handleRotateMyKey(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	id, ok := parsePathUUID(w, r)
+	if !ok {
+		return
+	}
+	var req rotateAPIKeyRequest
+	if err := s.decodeOptionalJSON(w, r, &req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "invalid JSON body: "+err.Error())
+		return
+	}
+	var expiresIn *time.Duration
+	if req.ExpiresInSeconds != nil {
+		d, err := parseKeyLifetime(req.ExpiresInSeconds)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		expiresIn = &d
+	}
+	key, token, err := s.accounts.RotateAPIKey(r.Context(), account.RotateAPIKeyRequest{
+		Principal: p, ID: id, ExpiresIn: expiresIn,
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.Header().Set("Location", "/api/v1/me/api-keys/"+key.ID.String())
+	writeJSON(w, http.StatusCreated, apiKeyCreateResponse{Key: toAPIKeyResponse(key), Token: token})
+}
+
+func parseKeyLifetime(seconds *int64) (time.Duration, error) {
+	if seconds == nil {
+		return 0, nil
+	}
+	if *seconds < 0 {
+		return 0, errors.New("expires_in_seconds must not be negative")
+	}
+	if *seconds > int64(account.MaxAPIKeyLifetime/time.Second) {
+		return 0, errors.New("expires_in_seconds exceeds the maximum of 10 years")
+	}
+	return time.Duration(*seconds) * time.Second, nil
 }
 
 func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {

@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)](go.mod)
 
-> 当前版本为 `v0.5`：新增**分片/断点续传上传**；`v0.4` 引入多用户账户体系（注册、登录、会话、用户级文件隔离、自助 API Key、管理员用户管理）。剩余路线见 [TODO.md](TODO.md)。
+> 当前版本为 `v0.6`：新增 **API Key 过期与原子轮换**；`v0.5` 引入分片/断点续传上传；`v0.4` 引入多用户账户体系。剩余路线见 [TODO.md](TODO.md)。
 
 ## 特性
 
@@ -21,7 +21,7 @@
 - **回收站**：软删除默认保留 `STORAGE_TRASH_RETENTION`（默认 7 天），可随时 `restore`，支持 `purge` 立即物理删除与批量删除；GC 到期自动清空。
 - **审计日志**：上传/秒传/下载/删除/恢复/清除/分享创建/撤销/分享下载均落库（actor、文件、哈希、大小、request id、来源 IP），`admin audit` 可检索，按 `AUDIT_RETENTION` 自动裁剪。
 - **配额**：按用户的文件数/字节数配额与全局存储上限（0 表示不限制），超限返回 `507`。
-- **安全默认**：API Key/会话令牌仅存 SHA-256（明文只出现一次），密码使用 bcrypt；`crypto/rand`、常量时间比较、作用域、按用户令牌桶限流、文件名/媒体类型白名单/大小校验、结构化日志脱敏。
+- **安全默认**：API Key/会话令牌仅存 SHA-256（明文只出现一次），密码使用 bcrypt；API Key 支持过期与原子轮换，撤销/轮换立即失效；`crypto/rand`、常量时间比较、作用域、按用户令牌桶限流、文件名/媒体类型白名单/大小校验、结构化日志脱敏。
 - **可观测**：`/healthz`、`/readyz`、Prometheus `/metrics`（HTTP、上传/下载、GC、完整性校验），后台定期抽样校验 Blob。
 - **可运维**：内嵌迁移（含回收站/审计）、`admin` CLI（Key、GC、审计、统计、校验、临时文件）、优雅停机、可选直接 TLS。
 - **工程化**：`make` 构建/测试/基准/lint；CI 覆盖 lint、`-race` 单测、真实 PostgreSQL 集成测试、端到端 smoke、`govulncheck`、镜像构建；tag 自动发布多平台二进制与 GHCR 镜像。
@@ -92,6 +92,7 @@ make build
 | `GET` | `/api/v1/me` | `read` | 当前用户资料 |
 | `GET`/`POST` | `/api/v1/me/api-keys` | `read`/`write` | 自助管理 API Key |
 | `DELETE` | `/api/v1/me/api-keys/{id}` | `write` | 撤销自己的 API Key |
+| `POST` | `/api/v1/me/api-keys/{id}/rotate` | `write` | 原子轮换：创建新 Key 并撤销旧 Key |
 | `GET`/`PATCH` | `/api/v1/admin/users[/{id}]` | `admin` | 管理员查看/禁用用户、授予管理员 |
 | `POST` | `/api/v1/files` | `write` | 上传原始字节流，`X-File-Name` 指定文件名 |
 | `POST` | `/api/v1/uploads` | `write` | 创建分片上传会话 |

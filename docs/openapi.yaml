@@ -1,12 +1,12 @@
 openapi: 3.0.3
 info:
   title: 123png-server API
-  version: 0.5.0
+  version: 0.6.0
   description: |
     新一代云端存储服务端 API。
 
-    认证支持两种等价方式：`Authorization: Bearer <api-key>` 或 `X-API-Key: <api-key>`。
-    权限作用域为 `read` / `write` / `admin`（admin 隐含全部）。
+    认证支持 `Authorization: Bearer <session|api-key>`（API Key 也可用 `X-API-Key`）。
+    权限作用域为 `read` / `write` / `admin`（admin 隐含全部）；API Key 可设置到期时间并支持原子轮换。
     分享链接下载（`/api/v1/shares/{token}/content`）为公开接口，无需 API Key。
   license:
     name: MIT
@@ -170,6 +170,46 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+  /api/v1/me/api-keys/{id}/rotate:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    post:
+      tags: [account]
+      summary: Rotate one of the current user's API keys
+      description: |
+        Atomically creates a replacement key with the same name and scopes and
+        revokes the old key. The old token stops working immediately. If
+        `expires_in_seconds` is omitted the old expiry policy is preserved.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RotateAPIKeyRequest"
+      responses:
+        "201":
+          description: Replacement key created; old key revoked
+          headers:
+            Location:
+              description: New key resource path
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIKeyCreateResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /api/v1/admin/users:
     get:
       tags: [admin]
@@ -1514,6 +1554,23 @@ components:
           items:
             type: string
             enum: [read, write, admin]
+        expires_in_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 315360000
+          description: Key lifetime in seconds; 0/omitted means no expiry (max 10 years).
+    RotateAPIKeyRequest:
+      type: object
+      properties:
+        expires_in_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 315360000
+          description: |
+            New lifetime. Omit to preserve the old key's expiry policy; 0 means
+            no expiry (max 10 years).
     APIKey:
       type: object
       required: [id, user_id, name, key_prefix, scopes, created_at]
@@ -1536,6 +1593,11 @@ components:
         created_at:
           type: string
           format: date-time
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Expiry deadline; null/absent means the key never expires.
         revoked_at:
           type: string
           format: date-time

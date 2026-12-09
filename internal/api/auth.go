@@ -50,6 +50,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			switch {
 			case errors.Is(err, auth.ErrKeyNotFound),
 				errors.Is(err, auth.ErrKeyRevoked),
+				errors.Is(err, auth.ErrKeyExpired),
 				errors.Is(err, auth.ErrSessionInvalid),
 				errors.Is(err, auth.ErrSessionNotFound):
 				s.logger.DebugContext(r.Context(), "credential rejected",

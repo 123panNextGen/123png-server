@@ -6,6 +6,9 @@
 
 ### Added
 
+- API Key 生命周期：可选 `expires_at`（迁移 0006）、逐次鉴权过期检查、单事务原子轮换（`POST /me/api-keys/{id}/rotate`、`admin rotate-key`）、`admin create-key -expires-in`。
+- `admin list-keys` 显示到期时间与 `expired` 状态；审计新增 `key.rotate`。
+- OpenAPI/smoke/测试覆盖 Key 过期与轮换。
 - 分片/断点续传上传：`POST /api/v1/uploads`、分片 PUT、查询/列表、完成、中止；`upload_sessions`/`upload_parts`（迁移 0005）。
 - 分片原子落盘与完成时全量校验（数量/大小/每片 SHA-256/整体 SHA-256/配额），`active → completing → completed` 防并发重复组装。
 - GC 清理过期分片会话与暂存目录；`admin gc` 增加 `uploads_deleted`。

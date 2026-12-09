@@ -56,14 +56,15 @@ storage.example.com {
 | 任务 | 命令 |
 | --- | --- |
 | 查看迁移状态 | `admin migrate`（输出 up to date 或已应用列表） |
-| 创建 Key | `admin create-key -name <name> -scopes read,write` |
-| 列出 Key | `admin list-keys`（显示所属用户与 prefix，不含明文） |
+| 创建 Key | `admin create-key -name <name> -scopes read,write [-expires-in 720h]` |
+| 列出 Key | `admin list-keys`（显示所属用户、prefix、到期时间与状态） |
 | 创建用户 | `admin create-user -username alice -email a@example.com -password '…' [ -admin ]` |
 | 列出用户 | `admin list-users` |
 | 重置密码 | `admin reset-password -user alice -password '…'`（撤销该用户全部会话） |
 | 禁用/启用用户 | `admin set-user-status -user alice -status disabled|active` |
 | 授予/撤销管理员 | `admin set-admin -user alice -admin=false` |
 | 吊销 Key | `admin revoke-key -id <uuid>` |
+| 轮换 Key | `admin rotate-key -id <uuid> [-expires-in 720h]`（省略/`-1` 沿用旧到期策略） |
 | 容量统计 | `admin stats`（文件数、Blob 行、逻辑/物理字节） |
 | 垃圾回收 | `admin gc -dry-run` 预览；`admin gc -retention 1h -trash-retention 168h` 执行 |
 | 完整性校验 | `admin verify -limit 1000`（全量可省略 `-limit`，耗时与数据量成正比）；或开启 `STORAGE_VERIFY_INTERVAL` |
@@ -132,15 +133,24 @@ GC 使用数据库 advisory lock 做跨实例互斥：同一时刻只有一个 G
 - 会话 TTL `AUTH_SESSION_TTL`（默认 30 天）；登出/禁用用户/重置密码会撤销会话。
 - 禁用用户或撤销 API Key 会主动清空当前进程的鉴权缓存；通过 CLI 在其他进程操作时，服务端缓存最多 `AUTH_CACHE_TTL` 后生效。
 - 邮箱验证、找回密码邮件、2FA、会话列表尚未实现（见 TODO）；遗忘密码由管理员 `reset-password` 处理。
-- 审计事件 `user.register`/`user.login`/`user.logout`/`user.status`/`key.create`/`key.revoke` 可在 `admin audit -action ...` 中查看。
+- 审计事件 `user.register`/`user.login`/`user.logout`/`user.status`/`key.create`/`key.revoke`/`key.rotate` 可在 `admin audit -action ...` 中查看。
 
 ### Key 轮换
+
+- 用户自助：`POST /api/v1/me/api-keys/{id}/rotate`（原子创建同权限新 Key + 撤销旧 Key，旧令牌立即失效）。
+- 管理员 CLI：`admin rotate-key -id <uuid> [-expires-in 720h]`；`-expires-in` 省略/`-1` 沿用旧到期策略，`0` 表示永不过期。
+- 创建时可直接指定有效期：`admin create-key -expires-in 720h` 或 API `expires_in_seconds`（最大 10 年）。
+- 到期 Key 在鉴权时返回 `401`；`admin list-keys` 状态显示 `expired`。鉴权缓存保存到期时间，因此缓存不会延长 Key 生命周期。
+
+### 手工轮换流程
+
+需要保留旧 Key 一段时间时：
 
 1. `admin create-key` 创建新 Key；
 2. 客户端切换；
 3. 观察旧 Key 用量（访问日志 `api_key_id`）；
 4. `admin revoke-key -id <old>`；
-5. 缓存最多 `AUTH_CACHE_TTL` 后完全失效。
+5. API/HTTP 撤销会立即清空当前进程缓存；通过 CLI 在其他进程撤销时，最多 `AUTH_CACHE_TTL` 后完全失效。
 
 ## 监控与告警
 

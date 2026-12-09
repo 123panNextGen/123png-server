@@ -34,6 +34,9 @@ func (r *Resolver) Authenticate(ctx context.Context, token string) (Principal, e
 		if key.UserStatus != "" && key.UserStatus != domain.UserActive {
 			return Principal{}, ErrKeyRevoked
 		}
+		if key.Expired(now()) {
+			return Principal{}, ErrKeyExpired
+		}
 		return key.Principal(), nil
 
 	case ValidTokenShapeWithPrefix(token, SessionPrefix):

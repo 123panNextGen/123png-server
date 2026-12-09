@@ -110,6 +110,53 @@ func TestAPIKeyLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrKeyNotFound, got %v", err)
 	}
 
+	// Expiry is persisted and returned with the key.
+	expires := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	_, expiringHash, expiringPrefix, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiring := auth.Key{
+		ID: uuid.New(), UserID: key.UserID, Name: "expiring", Hash: expiringHash, Prefix: expiringPrefix,
+		Scopes: []auth.Scope{auth.ScopeRead}, CreatedAt: time.Now().UTC(), ExpiresAt: &expires,
+	}
+	if err := repo.CreateAPIKey(ctx, expiring); err != nil {
+		t.Fatalf("create expiring key: %v", err)
+	}
+	gotExpiring, err := repo.FindAPIKey(ctx, expiring.Hash)
+	if err != nil || gotExpiring.ExpiresAt == nil || !gotExpiring.ExpiresAt.Equal(expires) {
+		t.Fatalf("expiring key = %+v, %v", gotExpiring, err)
+	}
+
+	// Rotation revokes the old key and inserts the replacement atomically.
+	token, hash, prefix, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = token
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	newKey := auth.Key{
+		ID: uuid.New(), UserID: expiring.UserID, Name: "rotated", Hash: hash, Prefix: prefix,
+		Scopes: []auth.Scope{auth.ScopeRead}, CreatedAt: now,
+	}
+	oldHash, err := repo.RotateAPIKeyForUser(ctx, expiring.ID, expiring.UserID, newKey, now)
+	if err != nil || oldHash != expiring.Hash {
+		t.Fatalf("RotateAPIKeyForUser = %x, %v", oldHash, err)
+	}
+	if _, err := repo.GetAPIKeyForUser(ctx, expiring.ID, expiring.UserID); err != nil {
+		t.Fatalf("get old key: %v", err)
+	}
+	if _, err := repo.FindAPIKey(ctx, expiring.Hash); !errors.Is(err, auth.ErrKeyRevoked) {
+		t.Fatalf("old key after rotate = %v", err)
+	}
+	gotOld, err := repo.GetAPIKeyForUser(ctx, expiring.ID, expiring.UserID)
+	if err != nil || gotOld.RevokedAt == nil {
+		t.Fatalf("old key record = %+v, %v", gotOld, err)
+	}
+	if _, err := repo.FindAPIKey(ctx, newKey.Hash); err != nil {
+		t.Fatalf("new key: %v", err)
+	}
+
 	ok, err := repo.RevokeAPIKey(ctx, key.ID)
 	if err != nil || !ok {
 		t.Fatalf("RevokeAPIKey = %v, %v", ok, err)

@@ -29,7 +29,7 @@ func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 func (s *Store) Pool() *pgxpool.Pool { return s.pool }
 
 const keyRecordColumns = `k.id, k.user_id, u.username, u.is_admin, u.status,
-	k.name, k.key_hash, k.key_prefix, k.scopes, k.created_at, k.revoked_at`
+	k.name, k.key_hash, k.key_prefix, k.scopes, k.created_at, k.expires_at, k.revoked_at`
 
 // FindAPIKey implements auth.Store.
 func (s *Store) FindAPIKey(ctx context.Context, hash [32]byte) (auth.Key, error) {
@@ -59,9 +59,9 @@ func (s *Store) CreateAPIKey(ctx context.Context, key auth.Key) error {
 	for _, sc := range key.Scopes {
 		scopes = append(scopes, string(sc))
 	}
-	_, err := s.pool.Exec(ctx, `INSERT INTO api_keys (id, user_id, name, key_hash, key_prefix, scopes, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		key.ID, key.UserID, key.Name, key.Hash[:], key.Prefix, scopes, key.CreatedAt)
+	_, err := s.pool.Exec(ctx, `INSERT INTO api_keys (id, user_id, name, key_hash, key_prefix, scopes, created_at, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		key.ID, key.UserID, key.Name, key.Hash[:], key.Prefix, scopes, key.CreatedAt, key.ExpiresAt)
 	if err != nil {
 		return fmt.Errorf("insert api key: %w", err)
 	}
@@ -110,10 +110,11 @@ func scanAPIKey(row scanner) (auth.Key, error) {
 		hash    []byte
 		scopes  []string
 		status  string
+		expires *time.Time
 		revoked *time.Time
 	)
 	if err := row.Scan(&k.ID, &k.UserID, &k.Username, &k.IsAdmin, &status,
-		&k.Name, &hash, &k.Prefix, &scopes, &k.CreatedAt, &revoked); err != nil {
+		&k.Name, &hash, &k.Prefix, &scopes, &k.CreatedAt, &expires, &revoked); err != nil {
 		return auth.Key{}, err
 	}
 	copy(k.Hash[:], hash)
@@ -121,6 +122,7 @@ func scanAPIKey(row scanner) (auth.Key, error) {
 		k.Scopes = append(k.Scopes, auth.Scope(sc))
 	}
 	k.UserStatus = domain.UserStatus(status)
+	k.ExpiresAt = expires
 	k.RevokedAt = revoked
 	return k, nil
 }
@@ -831,6 +833,56 @@ func (s *Store) ListAPIKeysByUser(ctx context.Context, userID uuid.UUID) ([]auth
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list user api keys: %w", err)
 	}
+	return out, nil
+}
+
+// GetAPIKeyForUser loads a key owned by userID.
+func (s *Store) GetAPIKeyForUser(ctx context.Context, id, userID uuid.UUID) (auth.Key, error) {
+	row := s.pool.QueryRow(ctx, `SELECT `+keyRecordColumns+`
+		FROM api_keys k JOIN users u ON u.id = k.user_id
+		WHERE k.id = $1 AND k.user_id = $2`, id, userID)
+	key, err := scanAPIKey(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.Key{}, domain.ErrNotFound
+		}
+		return auth.Key{}, fmt.Errorf("get user api key: %w", err)
+	}
+	return key, nil
+}
+
+// RotateAPIKeyForUser atomically inserts key and revokes oldID. It returns the
+// revoked key's hash so callers can evict it from the auth cache.
+func (s *Store) RotateAPIKeyForUser(ctx context.Context, oldID, userID uuid.UUID, key auth.Key, now time.Time) ([32]byte, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("begin rotate api key: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var oldHash []byte
+	err = tx.QueryRow(ctx, `UPDATE api_keys SET revoked_at = $3
+		WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+		RETURNING key_hash`, oldID, userID, now).Scan(&oldHash)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return [32]byte{}, domain.ErrNotFound
+		}
+		return [32]byte{}, fmt.Errorf("revoke old api key: %w", err)
+	}
+	scopes := make([]string, 0, len(key.Scopes))
+	for _, sc := range key.Scopes {
+		scopes = append(scopes, string(sc))
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO api_keys (id, user_id, name, key_hash, key_prefix, scopes, created_at, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		key.ID, key.UserID, key.Name, key.Hash[:], key.Prefix, scopes, key.CreatedAt, key.ExpiresAt); err != nil {
+		return [32]byte{}, fmt.Errorf("insert rotated api key: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return [32]byte{}, fmt.Errorf("commit rotate api key: %w", err)
+	}
+	var out [32]byte
+	copy(out[:], oldHash)
 	return out, nil
 }
 

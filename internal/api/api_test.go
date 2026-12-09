@@ -557,9 +557,15 @@ func (f *fakeAccounts) CreateAPIKey(_ context.Context, req account.CreateAPIKeyR
 	if err != nil {
 		return auth.Key{}, "", err
 	}
+	now := time.Now().UTC()
+	var expires *time.Time
+	if req.ExpiresIn > 0 {
+		t := now.Add(req.ExpiresIn)
+		expires = &t
+	}
 	key := auth.Key{
 		ID: uuid.New(), UserID: req.Principal.UserID, Username: req.Principal.Username,
-		Name: req.Name, Hash: hash, Prefix: prefix, Scopes: scopes, CreatedAt: time.Now().UTC(),
+		Name: req.Name, Hash: hash, Prefix: prefix, Scopes: scopes, CreatedAt: now, ExpiresAt: expires,
 	}
 	f.keys[key.ID] = key
 	f.keyTokens[key.ID] = token
@@ -571,6 +577,56 @@ func (f *fakeAccounts) CreateAPIKey(_ context.Context, req account.CreateAPIKeyR
 		UserID: key.UserID, Username: key.Username, IsAdmin: req.Principal.IsAdmin,
 		KeyID: key.ID, Name: key.Name, AuthMethod: "api_key", Scopes: scopeMap,
 	})
+	return key, token, nil
+}
+
+func (f *fakeAccounts) RotateAPIKey(_ context.Context, req account.RotateAPIKeyRequest) (auth.Key, string, error) {
+	f.mu.Lock()
+	old, ok := f.keys[req.ID]
+	if !ok || old.UserID != req.Principal.UserID || old.RevokedAt != nil {
+		f.mu.Unlock()
+		return auth.Key{}, "", domain.ErrNotFound
+	}
+	now := time.Now().UTC()
+	expires := old.ExpiresAt
+	if req.ExpiresIn != nil {
+		if *req.ExpiresIn < 0 || *req.ExpiresIn > account.MaxAPIKeyLifetime {
+			f.mu.Unlock()
+			return auth.Key{}, "", domain.ErrInvalid
+		}
+		if *req.ExpiresIn > 0 {
+			t := now.Add(*req.ExpiresIn)
+			expires = &t
+		} else {
+			expires = nil
+		}
+	}
+	token, hash, prefix, err := auth.GenerateToken()
+	if err != nil {
+		f.mu.Unlock()
+		return auth.Key{}, "", err
+	}
+	revoked := now
+	old.RevokedAt = &revoked
+	f.keys[old.ID] = old
+	if token, ok := f.keyTokens[old.ID]; ok {
+		f.auth.remove(token)
+	}
+	key := auth.Key{
+		ID: uuid.New(), UserID: old.UserID, Username: old.Username, Name: old.Name,
+		Hash: hash, Prefix: prefix, Scopes: old.Scopes, CreatedAt: now, ExpiresAt: expires,
+	}
+	f.keys[key.ID] = key
+	f.keyTokens[key.ID] = token
+	scopeMap := make(map[auth.Scope]bool, len(key.Scopes))
+	for _, sc := range key.Scopes {
+		scopeMap[sc] = true
+	}
+	f.auth.add(token, auth.Principal{
+		UserID: key.UserID, Username: key.Username, IsAdmin: req.Principal.IsAdmin,
+		KeyID: key.ID, Name: key.Name, AuthMethod: "api_key", Scopes: scopeMap,
+	})
+	f.mu.Unlock()
 	return key, token, nil
 }
 
@@ -1613,5 +1669,50 @@ func TestRegistrationDisabledAPI(t *testing.T) {
 	rec := api.publicJSON(t, http.MethodPost, "/api/v1/auth/register", body)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("disabled registration = %d", rec.Code)
+	}
+}
+
+func TestAPIKeyRotationAndExpiry(t *testing.T) {
+	t.Parallel()
+	api := newTestAPI(t, testAPIOptions{})
+	body, _ := json.Marshal(map[string]any{"name": "rotate", "expires_in_seconds": 3600})
+	rec := api.request(t, http.MethodPost, "/api/v1/me/api-keys", bytes.NewReader(body), nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d body=%s", rec.Code, rec.Body.String())
+	}
+	created := decodeJSON[apiKeyCreateResponse](t, rec)
+	if created.Key.ExpiresAt == nil {
+		t.Fatal("expires_at missing")
+	}
+	if rec = api.bearerRequest(t, http.MethodGet, "/api/v1/me", created.Token, nil); rec.Code != http.StatusOK {
+		t.Fatalf("key before rotate = %d", rec.Code)
+	}
+
+	body = []byte(`{"expires_in_seconds":0}`)
+	rec = api.request(t, http.MethodPost, "/api/v1/me/api-keys/"+created.Key.ID.String()+"/rotate", bytes.NewReader(body), nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("rotate = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rotated := decodeJSON[apiKeyCreateResponse](t, rec)
+	if rotated.Key.ID == created.Key.ID || rotated.Key.ExpiresAt != nil {
+		t.Fatalf("rotated = %+v", rotated)
+	}
+	if rec = api.bearerRequest(t, http.MethodGet, "/api/v1/me", created.Token, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("old key after rotate = %d", rec.Code)
+	}
+	if rec = api.bearerRequest(t, http.MethodGet, "/api/v1/me", rotated.Token, nil); rec.Code != http.StatusOK {
+		t.Fatalf("new key after rotate = %d", rec.Code)
+	}
+
+	// Rotation of a revoked key is a 404.
+	rec = api.request(t, http.MethodPost, "/api/v1/me/api-keys/"+created.Key.ID.String()+"/rotate", nil, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("rotate revoked = %d", rec.Code)
+	}
+	// Invalid lifetime is rejected.
+	body = []byte(`{"expires_in_seconds":-1}`)
+	rec = api.request(t, http.MethodPost, "/api/v1/me/api-keys/"+rotated.Key.ID.String()+"/rotate", bytes.NewReader(body), nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("negative expiry = %d", rec.Code)
 	}
 }

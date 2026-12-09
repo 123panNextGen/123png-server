@@ -237,7 +237,7 @@ func parsePathUUID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	raw := r.PathValue("id")
 	id, err := uuid.Parse(raw)
 	if err != nil || id == uuid.Nil {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "upload id must be a UUID")
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "id must be a UUID")
 		return uuid.Nil, false
 	}
 	return id, true

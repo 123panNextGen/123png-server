@@ -36,7 +36,7 @@ internal/domain  → 仅 uuid + blob.Codec
 ### 上传 `POST /api/v1/files`
 
 1. 中间件：request id → 访问日志 → 指标 → panic 恢复 → 路由。
-2. 鉴权：解析 Bearer/X-API-Key → `auth.Resolver` 区分 `pnk_`/`ses_` → API Key 走 `CachedStore`（负缓存），会话查 `sessions` 并校验过期/撤销/用户状态 → 作用域校验 → 按用户令牌桶限流。
+2. 鉴权：解析 Bearer/X-API-Key → `auth.Resolver` 区分 `pnk_`/`ses_` → API Key 走 `CachedStore`（负缓存）并校验撤销/到期/用户状态，会话查 `sessions` 并校验过期/撤销/用户状态 → 作用域校验 → 按用户令牌桶限流。
 3. Handler：读取 `X-File-Name`/`?name`、可选 `X-File-Id`；`Content-Length` 超限提前 413；`http.MaxBytesReader` 兜底。
 4. Service：
    - 文件名与媒体类型校验（拒绝路径分隔符、控制字符、超长；可配置 MIME 白名单）。
@@ -119,7 +119,7 @@ internal/domain  → 仅 uuid + blob.Codec
 ```
 users(id PK, username, email, password_hash, is_admin, status, created_at, updated_at, last_login_at)
 sessions(id PK, user_id FK→users, token_hash UNIQUE, token_prefix, created_at, expires_at, last_seen_at, revoked_at)
-api_keys(id PK, user_id FK→users, name, key_hash UNIQUE, key_prefix, scopes text[], created_at, revoked_at)
+api_keys(id PK, user_id FK→users, name, key_hash UNIQUE, key_prefix, scopes text[], created_at, expires_at, revoked_at)
 blobs(hash PK bytea(32), size_bytes, stored_bytes, codec smallint, ref_count, created_at)
 files(id PK, owner_id FK→users, blob_hash FK→blobs, name, content_type, size_bytes, created_at, deleted_at)
 shares(id PK, file_id FK→files, owner_id FK→users, token_hash UNIQUE, token_prefix, expires_at, max_downloads, download_count, created_at, revoked_at)
@@ -170,6 +170,7 @@ audit_events(id PK, created_at, actor_key_id, action, outcome, file_id, blob_has
 ## 安全设计
 
 - **认证**：API Key（`pnk_`）与登录会话（`ses_`）均为 256-bit 随机 token，服务端仅保存 SHA-256；查询按哈希索引，命中后再常量时间比较。密码使用 bcrypt（成本可配），未知用户也执行假哈希比较以减少时序差异。
+- **Key 生命周期**：`api_keys.expires_at` 可选（NULL 永不过期），每次鉴权都检查；轮换在单事务中插入新 Key 并撤销旧 Key，随后清除旧 Key 缓存，旧令牌立即失效。
 - **注册策略**：默认开放自注册（`AUTH_REGISTRATION_ENABLED`），可通过 CLI 预创建账户并关闭注册；管理员角色只能由 CLI/现有管理员授予。
 - **授权**：作用域 `read`/`write`/`admin`，`admin` 隐含全部；资源级校验按 `user_id` 在服务端完成，默认拒绝；会话/API Key 失效后立即拒绝（API Key 缓存可被撤销/禁用操作主动清空）。
 - **输入**：所有外部输入（文件名、媒体类型、UUID、limit/cursor、hash、JSON、请求体大小）均校验；路径完全由哈希派生，不接受用户路径。可选的 MIME 白名单在服务端强制。

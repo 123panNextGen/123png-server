@@ -243,6 +243,22 @@ func TestResolverAPIKey(t *testing.T) {
 	if _, err := r.Authenticate(context.Background(), token); !errors.Is(err, ErrKeyRevoked) {
 		t.Fatalf("expected ErrKeyRevoked, got %v", err)
 	}
+
+	// Expired keys are rejected; future expiry remains valid.
+	k := keys.keys[h]
+	k.UserStatus = domain.UserActive
+	future := time.Now().Add(time.Hour)
+	k.ExpiresAt = &future
+	keys.keys[h] = k
+	if _, err := r.Authenticate(context.Background(), token); err != nil {
+		t.Fatalf("future expiry: %v", err)
+	}
+	past := time.Now().Add(-time.Second)
+	k.ExpiresAt = &past
+	keys.keys[h] = k
+	if _, err := r.Authenticate(context.Background(), token); !errors.Is(err, ErrKeyExpired) {
+		t.Fatalf("expected ErrKeyExpired, got %v", err)
+	}
 }
 
 func TestResolverSession(t *testing.T) {

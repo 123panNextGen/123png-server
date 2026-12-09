@@ -60,15 +60,28 @@ code="$(status_code -H "Authorization: Bearer $session_token" "$BASE_URL/api/v1/
 echo "==> self-service API key"
 code="$(curl -sS -o "$workdir/key.json" -w '%{http_code}' \
   -X POST "$BASE_URL/api/v1/me/api-keys" -H "$AUTH" -H "Content-Type: application/json" \
-  -d '{"name":"smoke-tmp","scopes":["read"]}')"
+  -d '{"name":"smoke-tmp","scopes":["read"],"expires_in_seconds":3600}')"
 [ "$code" = "201" ] || fail "create API key returned $code: $(cat "$workdir/key.json")"
 temp_key="$(json_field token < "$workdir/key.json")"
 temp_key_id="$(json_field id < "$workdir/key.json")"
+grep -q '"expires_at"' "$workdir/key.json" || fail "API key response has no expiry"
 code="$(status_code -H "Authorization: Bearer $temp_key" "$BASE_URL/api/v1/me")"
 [ "$code" = "200" ] || fail "new API key /me returned $code"
-code="$(status_code -X DELETE -H "$AUTH" "$BASE_URL/api/v1/me/api-keys/$temp_key_id")"
-[ "$code" = "204" ] || fail "revoke API key returned $code"
+
+# Rotation atomically replaces the key; the old token stops working.
+code="$(curl -sS -o "$workdir/rotate.json" -w '%{http_code}' \
+  -X POST "$BASE_URL/api/v1/me/api-keys/$temp_key_id/rotate" -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"expires_in_seconds":3600}')"
+[ "$code" = "201" ] || fail "rotate API key returned $code: $(cat "$workdir/rotate.json")"
+rotated_key="$(json_field token < "$workdir/rotate.json")"
+rotated_id="$(json_field id < "$workdir/rotate.json")"
 code="$(status_code -H "Authorization: Bearer $temp_key" "$BASE_URL/api/v1/me")"
+[ "$code" = "401" ] || fail "old API key still valid after rotation ($code)"
+code="$(status_code -H "Authorization: Bearer $rotated_key" "$BASE_URL/api/v1/me")"
+[ "$code" = "200" ] || fail "rotated API key rejected ($code)"
+code="$(status_code -X DELETE -H "$AUTH" "$BASE_URL/api/v1/me/api-keys/$rotated_id")"
+[ "$code" = "204" ] || fail "revoke API key returned $code"
+code="$(status_code -H "Authorization: Bearer $rotated_key" "$BASE_URL/api/v1/me")"
 [ "$code" = "401" ] || fail "revoked API key still valid ($code)"
 
 echo "==> prepare payload"
