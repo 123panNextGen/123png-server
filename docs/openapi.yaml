@@ -1034,6 +1034,164 @@ paths:
         "416":
           description: Requested range is not satisfiable
 
+  /api/v1/p2p/peers:
+    get:
+      tags: [p2p]
+      summary: List the caller's peer advertisements
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+      responses:
+        "200":
+          description: Peer advertisements
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/P2PPeer"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      tags: [p2p]
+      summary: Register a peer and its cached content hashes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/P2PPeerRequest"
+      responses:
+        "201":
+          description: Peer registered
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/P2PPeerRegistration"
+        "400":
+          description: Invalid peer endpoint, key or cached hash
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          description: Per-user rate limit exceeded
+
+  /api/v1/p2p/peers/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    put:
+      tags: [p2p]
+      summary: Refresh a peer advertisement (heartbeat)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/P2PPeerRequest"
+      responses:
+        "200":
+          description: Peer refreshed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/P2PPeerRegistration"
+        "400":
+          description: Invalid peer endpoint, key or cached hash
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      tags: [p2p]
+      summary: Remove a peer advertisement
+      responses:
+        "204":
+          description: Peer removed
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/files/{id}/p2p:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      tags: [p2p]
+      summary: Get a chunk manifest and signed peer tickets for a file
+      responses:
+        "200":
+          description: Manifest and peer routes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/P2PManifest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Access denied
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/shares/{token}/p2p:
+    parameters:
+      - name: token
+        in: path
+        required: true
+        description: Plaintext share token (`shr_...`); it is the credential.
+        schema:
+          type: string
+    get:
+      tags: [p2p]
+      summary: Get a chunk manifest and signed peer tickets through a share link
+      description: |
+        When at least one peer ticket is available this consumes one share
+        download. Clients should fall back to the normal share endpoint if
+        direct peer transfer fails; the fallback may consume another download.
+      security: []
+      responses:
+        "200":
+          description: Manifest and peer routes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/P2PManifest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "410":
+          description: Share expired, revoked or download limit reached
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Public download rate limit exceeded
+
 components:
   securitySchemes:
     bearerAuth:
@@ -1619,6 +1777,114 @@ components:
           enum: [active, disabled]
         is_admin:
           type: boolean
+    P2PPeerRequest:
+      type: object
+      required: [name, endpoint, public_key, cached_hashes]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        endpoint:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Absolute http(s) base URL; credentials/query/fragment are rejected.
+        public_key:
+          type: string
+          description: base64url-encoded X25519 public key (32 bytes).
+        cached_hashes:
+          type: array
+          maxItems: 4096
+          items:
+            type: string
+            pattern: "^[0-9a-fA-F]{64}$"
+    P2PPeer:
+      type: object
+      required: [id, name, endpoint, public_key, created_at, last_seen_at, expires_at, cached_count]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        endpoint:
+          type: string
+        public_key:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        cached_count:
+          type: integer
+    P2PPeerRegistration:
+      type: object
+      required: [peer, server_public_key, server_key_id]
+      properties:
+        peer:
+          $ref: "#/components/schemas/P2PPeer"
+        server_public_key:
+          type: string
+          description: base64url Ed25519 public key for verifying tickets.
+        server_key_id:
+          type: string
+    P2PPeerRoute:
+      type: object
+      required: [peer_id, name, endpoint, ticket, key, expires_at]
+      properties:
+        peer_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        endpoint:
+          type: string
+        ticket:
+          type: string
+          description: base64url ticket, also contains the peer-wrapped content key.
+        key:
+          type: string
+          description: base64url AES-256-GCM key for decrypting chunks from this peer.
+        expires_at:
+          type: string
+          format: date-time
+    P2PManifest:
+      type: object
+      required: [file_id, hash, size, chunk_size, chunk_count, chunk_hashes, manifest_etag, peers]
+      properties:
+        file_id:
+          type: string
+          format: uuid
+        hash:
+          type: string
+        size:
+          type: integer
+          format: int64
+        chunk_size:
+          type: integer
+          format: int64
+        chunk_count:
+          type: integer
+        chunk_hashes:
+          type: array
+          items:
+            type: string
+        manifest_etag:
+          type: string
+        peers:
+          type: array
+          items:
+            $ref: "#/components/schemas/P2PPeerRoute"
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
     ErrorResponse:
       type: object
       required: [error]

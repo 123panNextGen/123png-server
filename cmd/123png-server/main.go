@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,6 +22,7 @@ import (
 	"github.com/123panNextGen/123png-server/internal/db"
 	"github.com/123panNextGen/123png-server/internal/logging"
 	"github.com/123panNextGen/123png-server/internal/metrics"
+	"github.com/123panNextGen/123png-server/internal/p2p"
 	"github.com/123panNextGen/123png-server/internal/ratelimit"
 	"github.com/123panNextGen/123png-server/internal/service"
 	"github.com/123panNextGen/123png-server/internal/storage/blob"
@@ -154,8 +156,34 @@ func run() error {
 		limiter.Run(ctx)
 	}()
 
+	var p2pSeed []byte
+	if cfg.P2P.SigningKey != "" {
+		p2pSeed, err = base64.RawURLEncoding.DecodeString(cfg.P2P.SigningKey)
+		if err != nil {
+			return fmt.Errorf("decode P2P_SIGNING_KEY: %w", err)
+		}
+	}
+	p2pSvc, err := p2p.New(p2p.Options{
+		Repository:      repo,
+		Blobs:           store,
+		Enabled:         cfg.P2P.Enabled,
+		ShareEnabled:    cfg.P2P.ShareEnabled,
+		ChunkSize:       cfg.P2P.ChunkSize,
+		TicketTTL:       cfg.P2P.TicketTTL,
+		PeerTTL:         cfg.P2P.PeerTTL,
+		MaxPeers:        cfg.P2P.MaxPeers,
+		MaxChunks:       cfg.P2P.MaxChunks,
+		MaxCachedHashes: cfg.P2P.MaxCachedHashes,
+		SigningSeed:     p2pSeed,
+		Logger:          logger,
+		Metrics:         registry,
+	})
+	if err != nil {
+		return fmt.Errorf("init p2p service: %w", err)
+	}
 	apiServer, err := api.New(api.Options{
 		Service:        svc,
+		P2P:            p2pSvc,
 		Accounts:       accounts,
 		Auth:           authenticator,
 		Logger:         logger,

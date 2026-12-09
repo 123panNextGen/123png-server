@@ -6,13 +6,14 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)](go.mod)
 
-> 当前版本为 `v0.9`：新增**审计告警 Webhook**（签名、重试、有界队列）；`v0.8` 引入 `admin verify` 双向一致性检查，`v0.7` 完成上传/压缩性能优化，`v0.6` 引入 API Key 过期与原子轮换。剩余路线见 [TODO.md](TODO.md)。
+> 当前版本为 `v0.10`：新增**P2P 直连下载**（服务器只做鉴权、manifest 与签名票据，客户端缓存分片直传，失败自动回退服务器）；`v0.9` 引入审计告警 Webhook，`v0.8` 引入 `admin verify` 双向一致性检查，`v0.7` 完成上传/压缩性能优化，`v0.6` 引入 API Key 过期与原子轮换。剩余路线见 [TODO.md](TODO.md)。
 
 ## 特性
 
 - **多用户**：用户名/邮箱注册、bcrypt 密码哈希、`ses_` 登录会话（仅存哈希、可撤销、可过期）、用户级文件/分享隔离；保留 API Key 作为编程凭证，并支持用户自助创建/撤销。
 - **内容去重**：以明文 SHA-256 为内容地址，相同内容在磁盘与数据库中只保存一份；文件记录与物理 Blob 分离，删除最后一个引用时才回收数据。
 - **分片/断点续传**：`POST /api/v1/uploads` 创建会话，分片可乱序/重传，`GET` 查询已收分片后续传，`POST .../complete` 流式校验哈希并组装；会话过期由 GC 清理。
+- **P2P 直连下载**：peer 注册缓存哈希，服务器签发短时 Ed25519 票据与 X25519 包装密钥；客户端按分片 SHA-256 校验、AES-GCM 传输、断点续传，失败自动回退服务器 Range。默认仅同一用户 peer，P2P/公共分享 P2P 均需显式开启。
 - **秒传**：`HEAD /api/v1/blobs/{hash}` 预检 + `POST /api/v1/files/instant` 直接创建文件记录。仅允许对**自己已拥有**的内容秒传，避免跨租户探测/窃取。
 - **签名分享**：为文件创建 `shr_` 令牌链接，支持过期时间与最大下载次数；令牌仅存 SHA-256，可随时撤销，公开下载无需 API Key，支持 `Range`/`ETag`。
 - **自适应压缩**：默认 zstd（级别可配），对不可压缩内容采样预判并跳过、压缩无收益时回退原文；编码器低内存复用，服务端流式哈希复用避免重复计算；每个 Blob 自带描述头。
@@ -23,7 +24,7 @@
 - **审计告警**：可配置 Webhook，按动作过滤异步投递（默认 purge/审计失败），带 HMAC 签名、重试、有界队列与投递指标。
 - **配额**：按用户的文件数/字节数配额与全局存储上限（0 表示不限制），超限返回 `507`。
 - **安全默认**：API Key/会话令牌仅存 SHA-256（明文只出现一次），密码使用 bcrypt；API Key 支持过期与原子轮换，撤销/轮换立即失效；`crypto/rand`、常量时间比较、作用域、按用户令牌桶限流、文件名/媒体类型白名单/大小校验、结构化日志脱敏。
-- **可观测**：`/healthz`、`/readyz`、Prometheus `/metrics`（HTTP、上传/下载、GC、完整性校验），后台定期抽样校验 Blob。
+- **可观测**：`/healthz`、`/readyz`、Prometheus `/metrics`（HTTP、上传/下载、GC、完整性校验、P2P 票据/manifest），后台定期抽样校验 Blob。
 - **可运维**：内嵌迁移（含回收站/审计）、`admin` CLI（Key、GC、审计、统计、双向一致性校验、临时文件）、优雅停机、可选直接 TLS。
 - **工程化**：`make` 构建/测试/基准/lint；CI 覆盖 lint、`-race` 单测、真实 PostgreSQL 集成测试、端到端 smoke、`govulncheck`、镜像构建；tag 自动发布多平台二进制与 GHCR 镜像。
 
@@ -38,7 +39,7 @@
                                                               content-addressed + zstd
 ```
 
-详细设计见 [docs/architecture.md](docs/architecture.md) 与 [docs/storage.md](docs/storage.md)。
+详细设计见 [docs/architecture.md](docs/architecture.md)、[docs/storage.md](docs/storage.md) 与 [docs/p2p.md](docs/p2p.md)。
 
 ## 快速开始
 
@@ -114,6 +115,9 @@ make build
 | `GET` | `/api/v1/shares?file_id=` | `read` | 列出自己的分享（不返回令牌） |
 | `DELETE` | `/api/v1/shares/{id}` | `write` | 撤销分享 |
 | `GET`/`HEAD` | `/api/v1/shares/{token}/content` | 公开 | 通过分享令牌下载（支持 Range） |
+| `POST`/`GET`/`PUT`/`DELETE` | `/api/v1/p2p/peers[/{id}]` | `write`/`read` | 注册、列出、心跳、删除 P2P 缓存节点 |
+| `GET` | `/api/v1/files/{id}/p2p` | `read` | 获取分片 manifest 与签名 peer 票据 |
+| `GET` | `/api/v1/shares/{token}/p2p` | 公开/需开启 | 分享文件的 P2P manifest（默认关闭） |
 | `GET` | `/api/v1/whoami` | `read` | 当前 Key 信息 |
 | `GET` | `/healthz` `/readyz` `/metrics` | - | 存活/就绪/指标 |
 

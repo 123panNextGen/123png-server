@@ -177,3 +177,8 @@ audit_events(id PK, created_at, actor_key_id, action, outcome, file_id, blob_has
 - **去重探测**：全局去重仍会通过正常上传的 `deduplicated` 字段暴露“内容是否存在”；秒传/预检则严格限制为已拥有该内容的用户（`admin` 可全局探测）。多租户需租户内去重或客户端加密（见 TODO）。
 - **资源耗尽**：上传大小上限、请求头大小上限、读头超时、令牌桶限流、数据库语句超时、`io.ReadAll` 仅用于测试。
 - **信息泄露**：错误响应不包含内部细节；日志不打印 token/内容；`/metrics` 无敏感信息（但建议内网暴露）。
+
+
+## P2P 控制面
+
+`internal/p2p` 只负责控制面：peer 注册/心跳、分片 manifest 缓存、同用户 peer 发现和 Ed25519 传输票据。文件字节不经过服务器；客户端通过 `PeerNode` 直连另一个客户端，AES-GCM 传输并用 manifest 的每片 SHA-256 校验。详细协议、安全边界与 NAT 限制见 [p2p.md](p2p.md)。

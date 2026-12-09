@@ -1,6 +1,6 @@
 # HTTP API
 
-Base path: `/api/v1`。除健康检查、指标、注册/登录和分享下载外，所有接口都需要认证。
+Base path: `/api/v1`。除健康检查、指标、注册/登录、分享下载/分享 P2P manifest 外，所有接口都需要认证。
 
 ## 认证
 
@@ -461,3 +461,78 @@ API Key 认证时返回 `key_id` 而非 `session_id`，`auth_method` 为 `api_ke
 - 当前为 `v1` 路径前缀；不兼容变更将引入 `/api/v2`。
 - 响应可能新增字段，客户端应忽略未知字段。
 - 未实现：分享链接、Webhook、OpenAPI 规范、OIDC（见 [TODO.md](../TODO.md)）。
+
+## P2P 下载
+
+P2P 需要服务端 `P2P_ENABLED=true`；默认只对同一用户的 peer 路由，公共分享 P2P 还需 `P2P_SHARE_ENABLED=true`。客户端必须校验 manifest 中的每片 SHA-256。
+
+### Peer 注册与心跳
+
+```
+POST   /api/v1/p2p/peers          # 注册；返回 peer 与 server_public_key
+GET    /api/v1/p2p/peers?limit=100
+PUT    /api/v1/p2p/peers/{id}     # 心跳/更新 endpoint、公钥、缓存哈希
+DELETE /api/v1/p2p/peers/{id}
+```
+
+请求：
+
+```json
+{
+  "name": "laptop",
+  "endpoint": "https://peer.example:9443",
+  "public_key": "<base64url X25519 32 字节>",
+  "cached_hashes": ["<64 位 SHA-256>"]
+}
+```
+
+- `endpoint` 仅接受绝对 `http(s)` URL，不能含凭证/query/fragment/`..`。
+- 只接受当前用户拥有且活跃文件的哈希；其他哈希静默忽略。
+- 注册返回 `201` 与 `server_public_key`/`server_key_id`；心跳返回 `200`。
+- peer TTL 默认 5 分钟；过期后不再出现在 manifest 中。
+
+### 文件 manifest
+
+```
+GET /api/v1/files/{id}/p2p
+```
+
+返回 `hash`、`size`、`chunk_size`、`chunk_count`、`chunk_hashes`、`manifest_etag` 与 `peers`。每个 peer 含：
+
+```json
+{
+  "peer_id": "…",
+  "name": "laptop",
+  "endpoint": "https://peer.example:9443",
+  "ticket": "<base64url 票据>",
+  "key": "<base64url 32 字节 AES 密钥>",
+  "expires_at": "…"
+}
+```
+
+### 公共分享 manifest
+
+```
+GET /api/v1/shares/{token}/p2p
+```
+
+需要 `P2P_SHARE_ENABLED=true`。有 peer 时该请求消耗一次分享下载额度；若 P2P 失败后回退普通下载，可能再消耗一次。分享 P2P 会向令牌持有者暴露 owner peer 地址，默认关闭。
+
+### 数据面（peer 实现）
+
+```
+GET <peer.endpoint>/p2p/v1/chunks/<file-hash>/<index>
+Authorization: Bearer <ticket>
+X-123png-Chunk-SHA256: <分片 SHA-256>
+```
+
+响应体为 `nonce(12) || AES-256-GCM(分片明文)`。下载者解密并校验哈希后才写盘。完整协议、票据二进制布局与安全边界见 [p2p.md](p2p.md)。
+
+### 错误
+
+| HTTP | code | 说明 |
+| --- | --- | --- |
+| 404 | `p2p_disabled` | P2P 未启用 |
+| 404 | `not_found` | 文件/peer 不存在或无权访问 |
+| 410 | `gone` | 分享过期/耗尽 |
+| 429 | `rate_limited` | 公共分享 manifest 限流 |

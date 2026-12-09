@@ -6,6 +6,11 @@
 
 ### Added
 
+- P2P 直连下载：peer 注册/心跳、按内容哈希发现缓存节点、每片 SHA-256 manifest、Ed25519 票据、X25519+HKDF 包装的 AES-256-GCM 内容密钥、断点续传与服务器 Range 回退。
+- 迁移 `0007_p2p.sql`：`p2p_peers`、`p2p_peer_blobs`、`p2p_manifests`；同用户 peer 路由，公共分享 P2P 默认关闭。
+- P2P API：`/api/v1/p2p/peers`、`/api/v1/files/{id}/p2p`、`/api/v1/shares/{token}/p2p`；OpenAPI/契约测试与审计/指标。
+- 配置：`P2P_*`（默认关闭；启用需 `P2P_SIGNING_KEY`）。
+
 - 审计告警 Webhook：按动作/前缀过滤、异步有界队列、HMAC-SHA256 签名、超时与 3 次重试；默认投递 `file.purge`/`audit.failure`，可配置 `share.*`。
 - 新增 `audit_alerts_total{result=sent|failed|dropped}` 指标；关闭时排空队列。
 - `admin verify` 默认双向一致性检查：新增 `ListBlobsAfter` 游标遍历，检测 DB 有行但物理 Blob 缺失/大小不符；支持 `-disk`/`-db` 单独运行。

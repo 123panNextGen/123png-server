@@ -101,7 +101,7 @@ func TestOpenAPIContract(t *testing.T) {
 	}
 
 	// Public endpoints must not inherit the global security requirement.
-	for _, p := range []string{"/healthz", "/readyz", "/metrics", "/api/v1/shares/{token}/content"} {
+	for _, p := range []string{"/healthz", "/readyz", "/metrics", "/api/v1/shares/{token}/content", "/api/v1/shares/{token}/p2p"} {
 		item, ok := paths[p].(map[string]any)
 		if !ok {
 			t.Fatalf("missing public path %s", p)

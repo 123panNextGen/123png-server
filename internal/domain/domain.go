@@ -105,6 +105,10 @@ const (
 	ActionKeyCreate     = "key.create"
 	ActionKeyRevoke     = "key.revoke"
 	ActionKeyRotate     = "key.rotate"
+	ActionP2PPeerCreate = "p2p.peer.create"
+	ActionP2PPeerUpdate = "p2p.peer.update"
+	ActionP2PPeerDelete = "p2p.peer.delete"
+	ActionP2PManifest   = "p2p.manifest"
 )
 
 // Share is a signed public link to a file. Only the hash of the bearer token

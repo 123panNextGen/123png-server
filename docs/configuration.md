@@ -72,6 +72,24 @@
 
 > 配额统计只计算活跃文件（回收站不计入），删除到回收站后可立即释放配额；但回收站仍占用物理空间，直到清除/GC。全局配额使用新数据的明文大小做保守估算。
 
+## P2P 下载
+
+P2P 默认关闭；启用前请阅读 [P2P 设计与安全](p2p.md)。所有 peer 只服务同一用户的文件；公共分享 P2P 需显式开启。
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `P2P_ENABLED` | `false` | 总开关；开启时 `P2P_SIGNING_KEY` 必填 |
+| `P2P_SHARE_ENABLED` | `false` | 允许公共分享 P2P；会把 owner peer 地址暴露给令牌持有者 |
+| `P2P_CHUNK_SIZE` | `4194304` | 分片大小（1–64 MiB）；已有 manifest 固定原大小 |
+| `P2P_TICKET_TTL` | `10m` | 传输票据有效期（≤1h） |
+| `P2P_PEER_TTL` | `5m` | peer 广告有效期（≤1h）；心跳应更频繁 |
+| `P2P_MAX_PEERS` | `8` | 单次 manifest 返回 peer 上限（1–64） |
+| `P2P_MAX_CHUNKS` | `100000` | 单文件最大分片数（1–1000000） |
+| `P2P_MAX_CACHED_HASHES` | `256` | 每 peer 缓存哈希声明上限（1–4096） |
+| `P2P_SIGNING_KEY` | 空 | base64url 32 字节 Ed25519 seed；多实例必须一致，轮换后旧 peer 需重新心跳 |
+
+> 生成密钥：`python3 -c 'import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode())'`。P2P 无 NAT 穿透：peer 需公网可达/端口映射/同局域网，否则客户端自动回退服务器。
+
 ## 认证与限流
 
 | 变量 | 默认 | 说明 |

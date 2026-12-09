@@ -5,6 +5,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -28,6 +29,7 @@ type Config struct {
 	Quota   Quota
 	Auth    Auth
 	Alert   Alert
+	P2P     P2P
 	Log     Log
 }
 
@@ -132,6 +134,21 @@ type Alert struct {
 	QueueSize  int
 }
 
+// P2P holds peer-to-peer download coordination settings.
+type P2P struct {
+	Enabled         bool
+	ShareEnabled    bool
+	ChunkSize       int64
+	TicketTTL       time.Duration
+	PeerTTL         time.Duration
+	MaxPeers        int
+	MaxChunks       int
+	MaxCachedHashes int
+	// SigningKey is a base64url-encoded 32-byte Ed25519 seed used to sign
+	// peer transfer tickets. It is required when Enabled is true.
+	SigningKey string
+}
+
 // Log holds logging configuration.
 type Log struct {
 	Level  slog.Level
@@ -211,6 +228,18 @@ func LoadFrom(lookup func(string) string) (Config, error) {
 	}
 	if len(cfg.Alert.Events) == 0 {
 		cfg.Alert.Events = []string{"file.purge", "audit.failure"}
+	}
+
+	cfg.P2P = P2P{
+		Enabled:         l.boolean("P2P_ENABLED", false),
+		ShareEnabled:    l.boolean("P2P_SHARE_ENABLED", false),
+		ChunkSize:       l.integer64("P2P_CHUNK_SIZE", 4<<20),
+		TicketTTL:       l.duration("P2P_TICKET_TTL", 10*time.Minute),
+		PeerTTL:         l.duration("P2P_PEER_TTL", 5*time.Minute),
+		MaxPeers:        l.integer("P2P_MAX_PEERS", 8),
+		MaxChunks:       l.integer("P2P_MAX_CHUNKS", 100000),
+		MaxCachedHashes: l.integer("P2P_MAX_CACHED_HASHES", 256),
+		SigningKey:      l.str("P2P_SIGNING_KEY", ""),
 	}
 
 	cfg.Auth = Auth{
@@ -340,6 +369,32 @@ func (c Config) Validate() error {
 			errs = append(errs, errors.New("ALERT_EVENTS must not be empty"))
 		}
 	}
+	if c.P2P.ChunkSize < 1<<20 || c.P2P.ChunkSize > 64<<20 {
+		errs = append(errs, errors.New("P2P_CHUNK_SIZE must be between 1 and 64 MiB"))
+	}
+	if c.P2P.TicketTTL <= 0 || c.P2P.TicketTTL > time.Hour {
+		errs = append(errs, errors.New("P2P_TICKET_TTL must be between 1ns and 1h"))
+	}
+	if c.P2P.PeerTTL <= 0 || c.P2P.PeerTTL > time.Hour {
+		errs = append(errs, errors.New("P2P_PEER_TTL must be between 1ns and 1h"))
+	}
+	if c.P2P.MaxPeers < 1 || c.P2P.MaxPeers > 64 {
+		errs = append(errs, errors.New("P2P_MAX_PEERS must be between 1 and 64"))
+	}
+	if c.P2P.MaxChunks < 1 || c.P2P.MaxChunks > 1_000_000 {
+		errs = append(errs, errors.New("P2P_MAX_CHUNKS must be between 1 and 1000000"))
+	}
+	if c.P2P.MaxCachedHashes < 1 || c.P2P.MaxCachedHashes > 4096 {
+		errs = append(errs, errors.New("P2P_MAX_CACHED_HASHES must be between 1 and 4096"))
+	}
+	if c.P2P.SigningKey != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(c.P2P.SigningKey)
+		if err != nil || len(raw) != 32 {
+			errs = append(errs, errors.New("P2P_SIGNING_KEY must be a base64url-encoded 32-byte seed"))
+		}
+	} else if c.P2P.Enabled {
+		errs = append(errs, errors.New("P2P_SIGNING_KEY is required when P2P_ENABLED=true"))
+	}
 	if c.Auth.BcryptCost < 4 || c.Auth.BcryptCost > 16 {
 		errs = append(errs, errors.New("AUTH_BCRYPT_COST must be between 4 and 16"))
 	}
@@ -367,6 +422,9 @@ func (c Config) Redacted() Config {
 	}
 	if c.Alert.Secret != "" {
 		c.Alert.Secret = "***"
+	}
+	if c.P2P.SigningKey != "" {
+		c.P2P.SigningKey = "***"
 	}
 	return c
 }

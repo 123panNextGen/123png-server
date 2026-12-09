@@ -46,7 +46,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	if _, err := db.Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `TRUNCATE files, blobs, api_keys, shares, sessions, audit_events, upload_sessions, users RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE files, blobs, api_keys, shares, sessions, audit_events, upload_sessions, p2p_peer_blobs, p2p_peers, p2p_manifests, users RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	return pool

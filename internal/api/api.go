@@ -20,6 +20,7 @@ import (
 	"github.com/123panNextGen/123png-server/internal/domain"
 	"github.com/123panNextGen/123png-server/internal/httpserver"
 	"github.com/123panNextGen/123png-server/internal/metrics"
+	p2pkg "github.com/123panNextGen/123png-server/internal/p2p"
 	"github.com/123panNextGen/123png-server/internal/ratelimit"
 	"github.com/123panNextGen/123png-server/internal/service"
 	"github.com/123panNextGen/123png-server/internal/storage/blob"
@@ -50,6 +51,19 @@ type Service interface {
 	AbortMultipart(ctx context.Context, p auth.Principal, id uuid.UUID) error
 }
 
+// P2PService is the peer-to-peer coordination interface required by the API.
+type P2PService interface {
+	Enabled() bool
+	ServerPublicKey() string
+	ServerKeyID() string
+	RegisterPeer(ctx context.Context, p auth.Principal, req p2pkg.RegisterPeerRequest) (p2pkg.PeerRegistration, error)
+	UpdatePeer(ctx context.Context, p auth.Principal, id uuid.UUID, req p2pkg.RegisterPeerRequest) (p2pkg.PeerRegistration, error)
+	DeletePeer(ctx context.Context, p auth.Principal, id uuid.UUID) error
+	ListPeers(ctx context.Context, p auth.Principal, limit int) ([]domain.P2PPeer, error)
+	ManifestForFile(ctx context.Context, p auth.Principal, fileID uuid.UUID) (p2pkg.Manifest, error)
+	ManifestForShare(ctx context.Context, token string, consume bool) (p2pkg.Manifest, error)
+}
+
 // AccountService is the user/account use-case interface required by the API.
 type AccountService interface {
 	Register(ctx context.Context, req account.RegisterRequest) (account.AuthResult, error)
@@ -67,6 +81,7 @@ type AccountService interface {
 // Options configures the API server.
 type Options struct {
 	Service        Service
+	P2P            P2PService
 	Accounts       AccountService
 	Auth           auth.Authenticator
 	Logger         *slog.Logger
@@ -82,6 +97,7 @@ type Options struct {
 // Server serves the HTTP API.
 type Server struct {
 	svc            Service
+	p2p            P2PService
 	accounts       AccountService
 	auth           auth.Authenticator
 	logger         *slog.Logger
@@ -117,6 +133,7 @@ func New(opts Options) (*Server, error) {
 	}
 	s := &Server{
 		svc:            opts.Service,
+		p2p:            opts.P2P,
 		accounts:       opts.Accounts,
 		auth:           opts.Auth,
 		logger:         opts.Logger,
@@ -143,6 +160,10 @@ func New(opts Options) (*Server, error) {
 	register("DELETE /api/v1/me/api-keys/{id}", s.require(auth.ScopeWrite, s.handleRevokeMyKey))
 	register("POST /api/v1/me/api-keys/{id}/rotate", s.require(auth.ScopeWrite, s.handleRotateMyKey))
 	register("GET /api/v1/admin/users", s.require(auth.ScopeAdmin, s.handleAdminListUsers))
+	register("POST /api/v1/p2p/peers", s.require(auth.ScopeWrite, s.handleRegisterP2PPeer))
+	register("GET /api/v1/p2p/peers", s.require(auth.ScopeRead, s.handleListP2PPeers))
+	register("PUT /api/v1/p2p/peers/{id}", s.require(auth.ScopeWrite, s.handleUpdateP2PPeer))
+	register("DELETE /api/v1/p2p/peers/{id}", s.require(auth.ScopeWrite, s.handleDeleteP2PPeer))
 	register("PATCH /api/v1/admin/users/{id}", s.require(auth.ScopeAdmin, s.handleAdminUpdateUser))
 	register("GET /healthz", s.handleHealth)
 	register("GET /readyz", s.handleReady)
@@ -165,10 +186,12 @@ func New(opts Options) (*Server, error) {
 	register("GET /api/v1/shares", s.require(auth.ScopeRead, s.handleListShares))
 	register("DELETE /api/v1/shares/{id}", s.require(auth.ScopeWrite, s.handleRevokeShare))
 	register("GET /api/v1/shares/{token}/content", s.handleSharedDownload)
+	register("GET /api/v1/shares/{token}/p2p", s.handleSharedP2P)
 	register("GET /api/v1/blobs/{hash}", s.require(auth.ScopeRead, s.handleByHash))
 	register("GET /api/v1/files/{id}", s.require(auth.ScopeRead, s.handleGet))
 	register("POST /api/v1/files/{id}/restore", s.require(auth.ScopeWrite, s.handleRestore))
 	register("GET /api/v1/files/{id}/content", s.require(auth.ScopeRead, s.handleDownload))
+	register("GET /api/v1/files/{id}/p2p", s.require(auth.ScopeRead, s.handleFileP2P))
 	register("DELETE /api/v1/files/{id}", s.require(auth.ScopeWrite, s.handleDelete))
 	register("/", s.handleNotFound)
 

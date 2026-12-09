@@ -46,6 +46,9 @@ func TestLoadDefaults(t *testing.T) {
 	if len(cfg.Alert.Events) != 2 || cfg.Alert.Events[0] != "file.purge" || cfg.Alert.QueueSize != 256 {
 		t.Errorf("alert defaults = %+v", cfg.Alert)
 	}
+	if cfg.P2P.Enabled || cfg.P2P.ShareEnabled || cfg.P2P.ChunkSize != 4<<20 || cfg.P2P.MaxPeers != 8 {
+		t.Errorf("p2p defaults = %+v", cfg.P2P)
+	}
 }
 
 func TestLoadOverrides(t *testing.T) {
@@ -173,12 +176,12 @@ func TestLoadRejectsUnknownLogFormat(t *testing.T) {
 
 func TestRedacted(t *testing.T) {
 	t.Parallel()
-	cfg := Config{DB: DB{URL: "postgres://user:pass@host/db"}, Alert: Alert{WebhookURL: "https://hooks.example.com/x?token=secret", Secret: "super-secret-value"}}
+	cfg := Config{DB: DB{URL: "postgres://user:pass@host/db"}, Alert: Alert{WebhookURL: "https://hooks.example.com/x?token=secret", Secret: "super-secret-value"}, P2P: P2P{SigningKey: "seed"}}
 	redacted := cfg.Redacted()
-	if redacted.DB.URL != "***" || redacted.Alert.Secret != "***" || redacted.Alert.WebhookURL != "***" {
+	if redacted.DB.URL != "***" || redacted.Alert.Secret != "***" || redacted.Alert.WebhookURL != "***" || redacted.P2P.SigningKey != "***" {
 		t.Fatalf("redacted = %+v", redacted)
 	}
-	if cfg.DB.URL == "***" || cfg.Alert.Secret == "***" || cfg.Alert.WebhookURL == "***" {
+	if cfg.DB.URL == "***" || cfg.Alert.Secret == "***" || cfg.Alert.WebhookURL == "***" || cfg.P2P.SigningKey == "***" {
 		t.Fatal("Redacted must not mutate the original")
 	}
 }
@@ -208,6 +211,13 @@ func TestTLSAndAllowlistValidation(t *testing.T) {
 		{"alert bad url", map[string]string{"ALERT_WEBHOOK_URL": "hooks"}, false},
 		{"alert short secret", map[string]string{"ALERT_WEBHOOK_URL": "https://hooks.example.com/audit", "ALERT_WEBHOOK_SECRET": "short"}, false},
 		{"alert bad queue", map[string]string{"ALERT_WEBHOOK_URL": "https://hooks.example.com/audit", "ALERT_QUEUE_SIZE": "0"}, false},
+		{"p2p disabled without key", map[string]string{"P2P_ENABLED": "false"}, true},
+		{"p2p enabled without key", map[string]string{"P2P_ENABLED": "true"}, false},
+		{"p2p enabled with bad key", map[string]string{"P2P_ENABLED": "true", "P2P_SIGNING_KEY": "bad"}, false},
+		{"p2p enabled with key", map[string]string{"P2P_ENABLED": "true", "P2P_SIGNING_KEY": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}, true},
+		{"p2p share without enabled", map[string]string{"P2P_SHARE_ENABLED": "true"}, true},
+		{"p2p chunk too small", map[string]string{"P2P_CHUNK_SIZE": "1024"}, false},
+		{"p2p ttl too long", map[string]string{"P2P_TICKET_TTL": "2h"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

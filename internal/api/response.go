@@ -16,6 +16,7 @@ import (
 	"github.com/123panNextGen/123png-server/internal/account"
 	"github.com/123panNextGen/123png-server/internal/domain"
 	"github.com/123panNextGen/123png-server/internal/httpserver"
+	p2pkg "github.com/123panNextGen/123png-server/internal/p2p"
 	"github.com/123panNextGen/123png-server/internal/storage/blob"
 )
 
@@ -136,6 +137,8 @@ func classify(err error) (status int, code, msg string) {
 		return http.StatusBadRequest, "invalid_request", err.Error()
 	case errors.Is(err, domain.ErrTooLarge), errors.As(err, &maxBytes):
 		return http.StatusRequestEntityTooLarge, "too_large", "request body exceeds the upload limit"
+	case errors.Is(err, p2pkg.ErrDisabled):
+		return http.StatusNotFound, "p2p_disabled", "p2p is not enabled"
 	case errors.Is(err, domain.ErrGone):
 		return http.StatusGone, "gone", err.Error()
 	case errors.Is(err, domain.ErrQuota):
