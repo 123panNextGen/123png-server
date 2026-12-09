@@ -102,7 +102,8 @@
 - [x] **客户端**：`PeerNode` 缓存节点、同步/异步 P2P 下载、断点续传、服务器 Range 回退
 - [x] **默认拒绝**：P2P 默认关闭、公共分享 P2P 默认关闭、只路由同用户 peer、SSRF 默认拒绝私网
 - [x] **可观测/审计**：`p2p_*` 指标、peer/manifest 审计、OpenAPI/契约测试
-- [ ] **NAT 穿透**：UPnP/STUN/TURN/WebRTC；当前需端口映射或同局域网
+- [x] **UPnP / NAT-PMP**：客户端显式开启后自动映射一个 TCP 端口、续租与删除
+- [ ] **STUN/TURN/WebRTC**：打洞/中继；当前仍需手动端口映射或同局域网
 - [ ] **跨用户 swarm**：租户内/公开分享的隐私与配额策略
 - [x] **服务端过期 peer 清理**：启动/GC 清理超过 24h 宽限期的广告
 - [x] **客户端缓存上限**：`PeerNode(max_cache_bytes=...)` 按 mtime LRU 淘汰

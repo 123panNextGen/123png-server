@@ -2,7 +2,7 @@
 
 P2P 下载让已缓存文件的客户端直接向其他可信客户端提供内容，服务器只负责**发现、鉴权和签名票据**，不再传输文件字节。它适合同一用户的多台设备、局域网，以及具有公网可达地址/端口映射的设备。
 
-> 当前实现是**服务器辅助的直连 P2P**，不是完整 BitTorrent：没有 DHT、没有跨用户 swarm、没有内置 NAT 打洞。NAT 后的设备需要端口映射，或等待后续 WebRTC/TURN 方案；无法直连时客户端自动回退服务器下载，可靠性不受影响。
+> 当前实现是**服务器辅助的直连 P2P**，不是完整 BitTorrent：没有 DHT、没有跨用户 swarm。SDK 可选 UPnP IGD / NAT-PMP 自动映射单个 TCP 端口；没有 STUN/TURN/WebRTC 打洞，路由器不支持时仍需手动端口映射。无法直连时客户端自动回退服务器下载，可靠性不受影响。
 
 ## 目标与非目标
 
@@ -17,7 +17,7 @@ P2P 下载让已缓存文件的客户端直接向其他可信客户端提供内�
 非目标（当前版本）：
 
 - 跨租户/陌生用户 swarm。
-- NAT 穿透、UPnP、STUN/TURN、WebRTC。
+- STUN/TURN/WebRTC 打洞；UPnP/NAT-PMP 由客户端 SDK 可选提供，服务端不参与。
 - 客户端静态加密（peer 缓存是明文，依赖磁盘权限/全盘加密）。
 - 服务器端 P2P 数据中继（那不会降低服务器带宽）。
 
@@ -206,10 +206,10 @@ python3 -c 'import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).rst
 
 ## 已知限制
 
-- 无 NAT 穿透：peer 需要公网可达地址、端口映射，或与下载者同局域网。无法直连时回退服务器。
+- 无 STUN/TURN/WebRTC 打洞；SDK 可选 UPnP/NAT-PMP 映射端口，路由器不支持时需手动端口映射/公网地址，或与下载者同局域网。无法直连时回退服务器。
 - 仅同一用户的 peer 参与；跨用户 swarm 需单独的隐私/租户策略。
 - 公共分享 P2P 默认关闭；启用后下载计数语义为“manifest 发放时计数”。
 - peer 广告/票据不持久化；peer 重启后重新注册缓存哈希。
 - 过期 peer 行在 24 小时宽限期后由启动清理/GC 删除；`admin gc` 输出 `p2p_peers_deleted`。
 - 文件下载过程中票据临近过期或 peer 返回 401 时，SDK 会重新获取 manifest 与票据（不重新计算分片）；公共分享不做票据刷新，失败时整包回退，避免按分片重复计数。
-- SDK 已提供 `PeerNode(max_cache_bytes=...)` LRU 缓存上限；带宽限制、UPnP、STUN/TURN/WebRTC、跨实例 peer 健康评分尚未实现。
+- SDK 已提供 `PeerNode(max_cache_bytes=...)` LRU 缓存上限与可选 UPnP/NAT-PMP；带宽限制、STUN/TURN/WebRTC、跨实例 peer 健康评分尚未实现。

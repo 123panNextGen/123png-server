@@ -76,7 +76,7 @@ storage.example.com {
 ### P2P 调度
 
 - P2P 默认关闭；启用需统一配置 `P2P_SIGNING_KEY`（多实例必须一致）并重启。轮换密钥后，现有 peer 在下一次心跳前可能无法验证新票据，客户端会回退服务器。
-- peer 需公网可达地址/端口映射，或与下载者同局域网；当前无 NAT 穿透。无法直连时 SDK 自动回退服务器 Range。
+- peer 需公网可达地址/端口映射，或与下载者同局域网；SDK 可选 UPnP/NAT-PMP 自动映射，路由器不支持时需手动映射。无 STUN/TURN/WebRTC 打洞；无法直连时自动回退服务器 Range。
 - 监控 `p2p_manifests_total`（首次大文件 manifest 计算会读/解压 Blob）、`p2p_tickets_total`、`p2p_peer_operations_total`。
 - 审计动作：`p2p.peer.create`、`p2p.peer.update`、`p2p.peer.delete`、`p2p.manifest`。
 - 公共分享 P2P 默认关闭（`P2P_SHARE_ENABLED=false`），避免向分享令牌持有者暴露 owner peer 地址；开启前评估隐私与下载计数语义。
