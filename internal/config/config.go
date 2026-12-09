@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"mime"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ type Config struct {
 	Upload  Upload
 	Quota   Quota
 	Auth    Auth
+	Alert   Alert
 	Log     Log
 }
 
@@ -121,6 +123,15 @@ type Auth struct {
 	BcryptCost          int
 }
 
+// Alert holds the optional audit alert webhook configuration.
+type Alert struct {
+	WebhookURL string
+	Secret     string
+	Events     []string
+	Timeout    time.Duration
+	QueueSize  int
+}
+
 // Log holds logging configuration.
 type Log struct {
 	Level  slog.Level
@@ -189,6 +200,17 @@ func LoadFrom(lookup func(string) string) (Config, error) {
 		MaxBytesPerKey:  l.integer64("QUOTA_MAX_BYTES_PER_KEY", 0),
 		MaxFilesPerKey:  l.integer64("QUOTA_MAX_FILES_PER_KEY", 0),
 		MaxStorageBytes: l.integer64("QUOTA_MAX_STORAGE_BYTES", 0),
+	}
+
+	cfg.Alert = Alert{
+		WebhookURL: l.str("ALERT_WEBHOOK_URL", ""),
+		Secret:     l.str("ALERT_WEBHOOK_SECRET", ""),
+		Events:     l.list("ALERT_EVENTS"),
+		Timeout:    l.duration("ALERT_TIMEOUT", 5*time.Second),
+		QueueSize:  l.integer("ALERT_QUEUE_SIZE", 256),
+	}
+	if len(cfg.Alert.Events) == 0 {
+		cfg.Alert.Events = []string{"file.purge", "audit.failure"}
 	}
 
 	cfg.Auth = Auth{
@@ -300,6 +322,24 @@ func (c Config) Validate() error {
 	if c.Auth.SessionTTL <= 0 {
 		errs = append(errs, errors.New("AUTH_SESSION_TTL must be positive"))
 	}
+	if c.Alert.WebhookURL != "" {
+		u, err := url.Parse(c.Alert.WebhookURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, errors.New("ALERT_WEBHOOK_URL must be an absolute http(s) URL"))
+		}
+		if c.Alert.Timeout <= 0 {
+			errs = append(errs, errors.New("ALERT_TIMEOUT must be positive"))
+		}
+		if c.Alert.QueueSize < 1 || c.Alert.QueueSize > 10000 {
+			errs = append(errs, errors.New("ALERT_QUEUE_SIZE must be between 1 and 10000"))
+		}
+		if c.Alert.Secret != "" && len(c.Alert.Secret) < 16 {
+			errs = append(errs, errors.New("ALERT_WEBHOOK_SECRET must be at least 16 bytes"))
+		}
+		if len(c.Alert.Events) == 0 {
+			errs = append(errs, errors.New("ALERT_EVENTS must not be empty"))
+		}
+	}
 	if c.Auth.BcryptCost < 4 || c.Auth.BcryptCost > 16 {
 		errs = append(errs, errors.New("AUTH_BCRYPT_COST must be between 4 and 16"))
 	}
@@ -321,6 +361,12 @@ func (c Config) Validate() error {
 func (c Config) Redacted() Config {
 	if c.DB.URL != "" {
 		c.DB.URL = "***"
+	}
+	if c.Alert.WebhookURL != "" {
+		c.Alert.WebhookURL = "***"
+	}
+	if c.Alert.Secret != "" {
+		c.Alert.Secret = "***"
 	}
 	return c
 }

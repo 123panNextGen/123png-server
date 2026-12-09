@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/123panNextGen/123png-server/internal/alert"
 	"github.com/123panNextGen/123png-server/internal/auth"
 	"github.com/123panNextGen/123png-server/internal/domain"
 	"github.com/123panNextGen/123png-server/internal/metrics"
@@ -130,6 +131,8 @@ type Options struct {
 	TrashRetention time.Duration
 	// AuditRetention is the audit log lifetime used by GC.
 	AuditRetention time.Duration
+	// Alerts optionally delivers selected audit events to a webhook.
+	Alerts *alert.Dispatcher
 }
 
 // Service implements the file use cases.
@@ -143,6 +146,7 @@ type Service struct {
 	maxUploads int
 	maxUpload  int64
 	bufPool    sync.Pool
+	alerts     *alert.Dispatcher
 	logger     *slog.Logger
 	metrics    *metrics.Registry
 	now        func() time.Time
@@ -218,6 +222,7 @@ func New(opts Options) (*Service, error) {
 		allowed:      opts.AllowedContentTypes,
 		trashTTL:     opts.TrashRetention,
 		auditTTL:     opts.AuditRetention,
+		alerts:       opts.Alerts,
 	}
 	if s.trashTTL <= 0 {
 		s.trashTTL = 7 * 24 * time.Hour
@@ -1613,6 +1618,13 @@ func (s *Service) audit(ctx context.Context, p auth.Principal, action, outcome s
 	}
 	if err := s.repo.RecordAudit(ctx, ev); err != nil {
 		s.logger.WarnContext(ctx, "record audit event failed", "action", action, "error", err)
+		if s.alerts != nil {
+			s.alerts.NotifyFailure(alert.FromAudit(ev))
+		}
+		return
+	}
+	if s.alerts != nil {
+		s.alerts.Notify(alert.FromAudit(ev))
 	}
 }
 

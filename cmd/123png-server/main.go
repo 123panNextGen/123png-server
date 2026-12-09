@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/123panNextGen/123png-server/internal/account"
+	"github.com/123panNextGen/123png-server/internal/alert"
 	"github.com/123panNextGen/123png-server/internal/api"
 	"github.com/123panNextGen/123png-server/internal/auth"
 	"github.com/123panNextGen/123png-server/internal/config"
@@ -88,6 +89,22 @@ func run() error {
 
 	repo := postgres.New(pool)
 	registry := metrics.NewRegistry()
+	alerts, err := alert.New(alert.Config{
+		URL: cfg.Alert.WebhookURL, Secret: cfg.Alert.Secret, Events: cfg.Alert.Events,
+		Timeout: cfg.Alert.Timeout, QueueSize: cfg.Alert.QueueSize,
+	}, logger, registry)
+	if err != nil {
+		return fmt.Errorf("init audit alerts: %w", err)
+	}
+	if alerts != nil {
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := alerts.Close(ctx); err != nil {
+				logger.Warn("close audit alerts failed", "error", err)
+			}
+		}()
+	}
 	svc, err := service.New(service.Options{
 		Repository:          repo,
 		Blobs:               store,
@@ -105,6 +122,7 @@ func run() error {
 		AllowedContentTypes: cfg.Upload.AllowedContentTypes,
 		TrashRetention:      cfg.Storage.TrashRetention,
 		AuditRetention:      cfg.Storage.AuditRetention,
+		Alerts:              alerts,
 	})
 	if err != nil {
 		return fmt.Errorf("init service: %w", err)
@@ -121,6 +139,7 @@ func run() error {
 		RegistrationEnabled: cfg.Auth.RegistrationEnabled,
 		InvalidateKey:       keys.Invalidate,
 		InvalidateAllKeys:   keys.InvalidateAll,
+		Alerts:              alerts,
 	})
 	if err != nil {
 		return fmt.Errorf("init account service: %w", err)

@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/123panNextGen/123png-server/internal/alert"
 	"github.com/123panNextGen/123png-server/internal/auth"
 	"github.com/123panNextGen/123png-server/internal/domain"
 	"github.com/123panNextGen/123png-server/internal/metrics"
@@ -79,6 +80,8 @@ type Options struct {
 	// InvalidateAllKeys flushes the key cache after a user is disabled or a
 	// password reset, where individual key hashes are not known.
 	InvalidateAllKeys func()
+	// Alerts optionally delivers selected audit events to a webhook.
+	Alerts *alert.Dispatcher
 }
 
 // Service implements account use cases.
@@ -93,6 +96,7 @@ type Service struct {
 	dummyHash     []byte
 	invalidate    func([32]byte)
 	invalidateAll func()
+	alerts        *alert.Dispatcher
 
 	registered   *metrics.Counter
 	loginsOK     *metrics.Counter
@@ -138,6 +142,7 @@ func New(opts Options) (*Service, error) {
 		dummyHash:     dummy,
 		invalidate:    opts.InvalidateKey,
 		invalidateAll: opts.InvalidateAllKeys,
+		alerts:        opts.Alerts,
 	}
 	if opts.Metrics != nil {
 		s.registered = opts.Metrics.Counter("auth_registrations_total", "Successful user registrations.", nil)
@@ -683,6 +688,13 @@ func (s *Service) audit(ctx context.Context, p auth.Principal, action, outcome s
 	}
 	if err := s.repo.RecordAudit(ctx, ev); err != nil {
 		s.logger.WarnContext(ctx, "record audit event failed", "action", action, "error", err)
+		if s.alerts != nil {
+			s.alerts.NotifyFailure(alert.FromAudit(ev))
+		}
+		return
+	}
+	if s.alerts != nil {
+		s.alerts.Notify(alert.FromAudit(ev))
 	}
 }
 

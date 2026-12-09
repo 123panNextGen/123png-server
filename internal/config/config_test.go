@@ -43,6 +43,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Log.Level != slog.LevelInfo || cfg.Log.Format != "json" {
 		t.Errorf("log = %+v", cfg.Log)
 	}
+	if len(cfg.Alert.Events) != 2 || cfg.Alert.Events[0] != "file.purge" || cfg.Alert.QueueSize != 256 {
+		t.Errorf("alert defaults = %+v", cfg.Alert)
+	}
 }
 
 func TestLoadOverrides(t *testing.T) {
@@ -170,11 +173,12 @@ func TestLoadRejectsUnknownLogFormat(t *testing.T) {
 
 func TestRedacted(t *testing.T) {
 	t.Parallel()
-	cfg := Config{DB: DB{URL: "postgres://user:pass@host/db"}}
-	if got := cfg.Redacted().DB.URL; got != "***" {
-		t.Fatalf("redacted url = %q", got)
+	cfg := Config{DB: DB{URL: "postgres://user:pass@host/db"}, Alert: Alert{WebhookURL: "https://hooks.example.com/x?token=secret", Secret: "super-secret-value"}}
+	redacted := cfg.Redacted()
+	if redacted.DB.URL != "***" || redacted.Alert.Secret != "***" || redacted.Alert.WebhookURL != "***" {
+		t.Fatalf("redacted = %+v", redacted)
 	}
-	if cfg.DB.URL == "***" {
+	if cfg.DB.URL == "***" || cfg.Alert.Secret == "***" || cfg.Alert.WebhookURL == "***" {
 		t.Fatal("Redacted must not mutate the original")
 	}
 }
@@ -200,6 +204,10 @@ func TestTLSAndAllowlistValidation(t *testing.T) {
 		{"zero upload ttl", map[string]string{"UPLOAD_SESSION_TTL": "0s"}, false},
 		{"zero active uploads", map[string]string{"UPLOAD_MAX_ACTIVE_SESSIONS": "0"}, false},
 		{"upload exceeds multipart capacity", map[string]string{"UPLOAD_PART_SIZE": "1048576", "MAX_UPLOAD_BYTES": "11258999068426"}, false},
+		{"alert webhook", map[string]string{"ALERT_WEBHOOK_URL": "https://hooks.example.com/audit", "ALERT_WEBHOOK_SECRET": "0123456789abcdef"}, true},
+		{"alert bad url", map[string]string{"ALERT_WEBHOOK_URL": "hooks"}, false},
+		{"alert short secret", map[string]string{"ALERT_WEBHOOK_URL": "https://hooks.example.com/audit", "ALERT_WEBHOOK_SECRET": "short"}, false},
+		{"alert bad queue", map[string]string{"ALERT_WEBHOOK_URL": "https://hooks.example.com/audit", "ALERT_QUEUE_SIZE": "0"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

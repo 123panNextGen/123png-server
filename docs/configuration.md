@@ -52,6 +52,11 @@
 | `STORAGE_VERIFY_INTERVAL` | `0` | 后台完整性校验间隔；`0` 关闭 |
 | `STORAGE_VERIFY_LIMIT` | `100` | 每轮校验的 Blob 数量（按哈希字典序续扫、循环） |
 | `AUDIT_RETENTION` | `2160h`（90 天） | 审计事件保留时间；`0` 不裁剪 |
+| `ALERT_WEBHOOK_URL` | 空 | 审计告警 Webhook；空表示关闭。仅支持 `http(s)` |
+| `ALERT_WEBHOOK_SECRET` | 空 | HMAC-SHA256 签名密钥；设置时至少 16 字节，建议生产启用 |
+| `ALERT_EVENTS` | `file.purge,audit.failure` | 逗号分隔的动作或前缀（`share.*`）；默认覆盖 purge 与审计写入失败 |
+| `ALERT_TIMEOUT` | `5s` | 单次 Webhook 请求超时 |
+| `ALERT_QUEUE_SIZE` | `256` | 异步投递队列上限；满时丢弃并计入 `audit_alerts_total{result="dropped"}` |
 
 ## 上传限制与配额
 

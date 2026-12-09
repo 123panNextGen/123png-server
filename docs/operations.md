@@ -96,6 +96,17 @@ GC 使用数据库 advisory lock 做跨实例互斥：同一时刻只有一个 G
 - `admin gc` 输出新增 `uploads_deleted` 计数；磁盘空间未释放时检查 `admin gc -dry-run`。
 - 分片上传依赖本地暂存目录，与当前“单实例独享本地存储”的部署假设一致。
 
+### 审计告警
+
+配置 `ALERT_WEBHOOK_URL` 后，选中的审计事件会异步 POST 到 Webhook（不阻塞请求）：
+
+- 默认事件：`file.purge`、`audit.failure`（审计写入数据库失败）。
+- 可用 `ALERT_EVENTS` 增加 `share.download`、`share.*`、`user.status` 等；支持精确动作与 `前缀.*`。
+- 请求头：`X-123png-Event`、`X-123png-Timestamp`、`X-123png-Signature`（`sha256=HMAC(secret, "<timestamp>.<body>")`）。
+- 有界队列（`ALERT_QUEUE_SIZE`）+ 3 次重试；失败/丢弃记录日志与 `audit_alerts_total{result="sent|failed|dropped"}`。
+- 告警是尽力而为的旁路，**不是**审计事实来源；审计仍以 PostgreSQL 表为准。异常分享下载的阈值判断建议在接收端按事件聚合。
+- 可用 `ALERT_EVENTS=share.download` 投递样本，再在告警系统做速率/基线规则。
+
 ### 回收站与合规
 
 - 删除文件默认进入回收站（`STORAGE_TRASH_RETENTION`，默认 7 天）。回收站继续占用磁盘与 Blob 引用。
@@ -161,6 +172,8 @@ GC 使用数据库 advisory lock 做跨实例互斥：同一时刻只有一个 G
 | `http_requests_total{status=~"5.."}` | 5xx 比例 > 1% 持续 5m |
 | `http_request_duration_seconds` P99 | 超过业务 SLO |
 | `storage_gc_blobs_deleted_total` | 异常飙升可能意味着上传失败或 GC 误配 |
+| `audit_alerts_total{result="failed"}` | Webhook 持续失败，检查 URL/网络/接收端 |
+| `audit_alerts_total{result="dropped"}` | 告警队列满，需扩容或降低事件量 |
 | `/readyz` | 连续失败 3 次告警（数据库不可用） |
 | 磁盘使用率 | Blob 卷 > 80% |
 | PostgreSQL | 连接数接近 `max_connections`、慢查询 |

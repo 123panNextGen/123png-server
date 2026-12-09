@@ -6,6 +6,8 @@
 
 ### Added
 
+- 审计告警 Webhook：按动作/前缀过滤、异步有界队列、HMAC-SHA256 签名、超时与 3 次重试；默认投递 `file.purge`/`audit.failure`，可配置 `share.*`。
+- 新增 `audit_alerts_total{result=sent|failed|dropped}` 指标；关闭时排空队列。
 - `admin verify` 默认双向一致性检查：新增 `ListBlobsAfter` 游标遍历，检测 DB 有行但物理 Blob 缺失/大小不符；支持 `-disk`/`-db` 单独运行。
 - 性能：上传路径复用 spool 阶段计算的 SHA-256（`PutTrusted`），避免第二次全量哈希；Service 上传基准约 6.7ms → 3.2ms（4MiB）。
 - 性能：zstd 编码器启用低内存模式，上传/Blob 缓冲改为 64KiB/256KiB 并复用；不可压缩内容采样预判后跳过压缩，4MiB 不可压缩写入约 6.1ms → 4.4ms。

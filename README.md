@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)](go.mod)
 
-> 当前版本为 `v0.8`：新增 **`admin verify` 双向一致性检查**（磁盘哈希 + DB→物理文件存在性）；`v0.7` 完成上传/压缩性能优化，`v0.6` 引入 API Key 过期与原子轮换，`v0.5` 引入分片/断点续传上传，`v0.4` 引入多用户账户体系。剩余路线见 [TODO.md](TODO.md)。
+> 当前版本为 `v0.9`：新增**审计告警 Webhook**（签名、重试、有界队列）；`v0.8` 引入 `admin verify` 双向一致性检查，`v0.7` 完成上传/压缩性能优化，`v0.6` 引入 API Key 过期与原子轮换。剩余路线见 [TODO.md](TODO.md)。
 
 ## 特性
 
@@ -20,6 +20,7 @@
 - **可靠写入**：上传全程流式落盘、临时文件 + `fsync` + 原子 rename；读取校验头部，离线 `verify` 校验全量哈希；GC 回收崩溃残留与无引用数据（带保护窗口）。
 - **回收站**：软删除默认保留 `STORAGE_TRASH_RETENTION`（默认 7 天），可随时 `restore`，支持 `purge` 立即物理删除与批量删除；GC 到期自动清空。
 - **审计日志**：上传/秒传/下载/删除/恢复/清除/分享创建/撤销/分享下载均落库（actor、文件、哈希、大小、request id、来源 IP），`admin audit` 可检索，按 `AUDIT_RETENTION` 自动裁剪。
+- **审计告警**：可配置 Webhook，按动作过滤异步投递（默认 purge/审计失败），带 HMAC 签名、重试、有界队列与投递指标。
 - **配额**：按用户的文件数/字节数配额与全局存储上限（0 表示不限制），超限返回 `507`。
 - **安全默认**：API Key/会话令牌仅存 SHA-256（明文只出现一次），密码使用 bcrypt；API Key 支持过期与原子轮换，撤销/轮换立即失效；`crypto/rand`、常量时间比较、作用域、按用户令牌桶限流、文件名/媒体类型白名单/大小校验、结构化日志脱敏。
 - **可观测**：`/healthz`、`/readyz`、Prometheus `/metrics`（HTTP、上传/下载、GC、完整性校验），后台定期抽样校验 Blob。
