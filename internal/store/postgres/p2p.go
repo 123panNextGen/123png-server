@@ -133,6 +133,21 @@ func (s *Store) DeleteP2PPeer(ctx context.Context, id, owner uuid.UUID, all bool
 	return tag.RowsAffected() > 0, nil
 }
 
+// DeleteExpiredP2PPeers removes peer rows whose advertisement expired before
+// olderThan. Callers keep a grace window so a briefly offline peer can revive.
+func (s *Store) DeleteExpiredP2PPeers(ctx context.Context, olderThan time.Time, limit int) (int64, error) {
+	if limit <= 0 || limit > 10000 {
+		limit = 1000
+	}
+	tag, err := s.pool.Exec(ctx, `WITH doomed AS (
+		SELECT id FROM p2p_peers WHERE expires_at < $1 ORDER BY expires_at LIMIT $2
+	) DELETE FROM p2p_peers p USING doomed d WHERE p.id = d.id`, olderThan.UTC(), limit)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired p2p peers: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 // ListP2PPeersForHash returns unexpired peers owned by owner that advertise
 // hash. The client verifies every chunk; this list is only a routing hint.
 func (s *Store) ListP2PPeersForHash(ctx context.Context, owner uuid.UUID, hash [32]byte, now time.Time, limit int) ([]domain.P2PPeer, error) {

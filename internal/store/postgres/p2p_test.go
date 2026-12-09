@@ -76,3 +76,29 @@ func TestP2PPeerAndManifestLifecycle(t *testing.T) {
 		t.Fatalf("DeleteP2PPeer = %v, %v", ok, err)
 	}
 }
+
+func TestP2PExpiredPeerCleanup(t *testing.T) {
+	pool := testPool(t)
+	repo := New(pool)
+	ctx := context.Background()
+	key := createKey(t, repo)
+	now := time.Now().UTC()
+	for i, expires := range []time.Time{now.Add(-2 * time.Hour), now.Add(time.Hour)} {
+		peer := domain.P2PPeer{
+			ID: uuid.New(), OwnerID: key.UserID, Name: "peer",
+			Endpoint: "http://127.0.0.1:1234", PublicKey: [32]byte{byte(i)},
+			CreatedAt: now, UpdatedAt: now, LastSeenAt: now, ExpiresAt: expires,
+		}
+		if err := repo.CreateP2PPeer(ctx, peer, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deleted, err := repo.DeleteExpiredP2PPeers(ctx, now.Add(-time.Hour), 10)
+	if err != nil || deleted != 1 {
+		t.Fatalf("DeleteExpiredP2PPeers = %d, %v", deleted, err)
+	}
+	peers, err := repo.ListP2PPeers(ctx, key.UserID, false, 10)
+	if err != nil || len(peers) != 1 {
+		t.Fatalf("remaining peers = %+v, %v", peers, err)
+	}
+}

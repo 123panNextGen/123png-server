@@ -200,7 +200,7 @@ python3 -c 'import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).rst
 
 - 多实例部署必须使用相同 `P2P_SIGNING_KEY`，否则不同实例签发的票据互不兼容。
 - `p2p_manifests` 可按普通表备份；丢失后会按需重新计算。
-- peer 过期记录由查询过滤；建议定期清理 `p2p_peers`（后续可加入 GC）。
+- 进程启动与 GC 每轮会清理过期超过 24 小时（`PeerCleanupGrace`）的 peer 行，避免离线设备广告无限增长；活跃 peer 不受影响。
 - 监控 `p2p_manifests_total` 的突增（可能有人反复请求大文件 manifest）、`p2p_tickets_total` 与审计。
 - 服务器只承担 manifest 计算与签名；大文件首次 manifest 计算仍有磁盘读/解压成本，建议设置 `P2P_CHUNK_SIZE` 与限流。
 
@@ -210,5 +210,6 @@ python3 -c 'import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).rst
 - 仅同一用户的 peer 参与；跨用户 swarm 需单独的隐私/租户策略。
 - 公共分享 P2P 默认关闭；启用后下载计数语义为“manifest 发放时计数”。
 - peer 广告/票据不持久化；peer 重启后重新注册缓存哈希。
+- 过期 peer 行在 24 小时宽限期后由启动清理/GC 删除；`admin gc` 输出 `p2p_peers_deleted`。
 - 下载过程中票据过期（默认 10 分钟）会导致回退服务器；超大文件可增大 `P2P_TICKET_TTL`（≤1h）或分段重取 manifest。
 - 暂未实现 peer 缓存容量淘汰、带宽限制、UPnP、STUN/TURN/WebRTC、跨实例 peer 健康评分。

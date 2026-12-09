@@ -80,7 +80,7 @@ storage.example.com {
 - 监控 `p2p_manifests_total`（首次大文件 manifest 计算会读/解压 Blob）、`p2p_tickets_total`、`p2p_peer_operations_total`。
 - 审计动作：`p2p.peer.create`、`p2p.peer.update`、`p2p.peer.delete`、`p2p.manifest`。
 - 公共分享 P2P 默认关闭（`P2P_SHARE_ENABLED=false`），避免向分享令牌持有者暴露 owner peer 地址；开启前评估隐私与下载计数语义。
-- peer 过期行当前不主动删除，查询会过滤；建议后续加入 GC。
+- 过期 peer 行有 24 小时宽限期，启动和每轮 GC 会删除；`admin gc` 输出 `p2p_peers_deleted`。
 
 ### GC 调度
 

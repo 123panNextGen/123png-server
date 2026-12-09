@@ -42,6 +42,7 @@ type Repository interface {
 	ListP2PPeers(ctx context.Context, owner uuid.UUID, all bool, limit int) ([]domain.P2PPeer, error)
 	UpdateP2PPeer(ctx context.Context, peer domain.P2PPeer, blobs []domain.P2PPeerBlob) (domain.P2PPeer, error)
 	DeleteP2PPeer(ctx context.Context, id, owner uuid.UUID, all bool) (bool, error)
+	DeleteExpiredP2PPeers(ctx context.Context, olderThan time.Time, limit int) (int64, error)
 	ListP2PPeersForHash(ctx context.Context, owner uuid.UUID, hash [32]byte, now time.Time, limit int) ([]domain.P2PPeer, error)
 	GetP2PManifest(ctx context.Context, hash [32]byte) (domain.P2PManifest, error)
 	PutP2PManifest(ctx context.Context, manifest domain.P2PManifest) error
@@ -67,6 +68,10 @@ type Options struct {
 	Now         func() time.Time
 	NewID       func() uuid.UUID
 }
+
+// PeerCleanupGrace is how long expired peer rows are kept so a briefly
+// offline device can refresh its advertisement.
+const PeerCleanupGrace = 24 * time.Hour
 
 // PeerRoute is a peer candidate plus its short-lived ticket and content key.
 type PeerRoute struct {
@@ -276,6 +281,18 @@ func (s *Service) DeletePeer(ctx context.Context, p auth.Principal, id uuid.UUID
 	}
 	s.audit(ctx, p, domain.ActionP2PPeerDelete, 0, nil)
 	return nil
+}
+
+// CleanupExpiredPeers removes stale peer rows. It is safe to call from a
+// periodic GC job; active peers are never removed.
+func (s *Service) CleanupExpiredPeers(ctx context.Context, olderThan time.Time, limit int) (int64, error) {
+	if !s.Enabled() {
+		return 0, nil
+	}
+	if olderThan.IsZero() {
+		olderThan = s.now().UTC().Add(-PeerCleanupGrace)
+	}
+	return s.repo.DeleteExpiredP2PPeers(ctx, olderThan, limit)
 }
 
 // ListPeers lists the caller's peer advertisements.

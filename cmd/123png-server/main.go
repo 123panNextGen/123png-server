@@ -181,6 +181,13 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("init p2p service: %w", err)
 	}
+	if cfg.P2P.Enabled {
+		if removed, err := p2pSvc.CleanupExpiredPeers(ctx, time.Now().UTC().Add(-p2p.PeerCleanupGrace), 1000); err != nil {
+			logger.Warn("initial p2p peer cleanup failed", "error", err)
+		} else if removed > 0 {
+			logger.Info("initial p2p peer cleanup", "peers_deleted", removed)
+		}
+	}
 	apiServer, err := api.New(api.Options{
 		Service:        svc,
 		P2P:            p2pSvc,
@@ -202,7 +209,7 @@ func run() error {
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go runGC(runCtx, svc, cfg, logger)
+	go runGC(runCtx, svc, p2pSvc, cfg, logger)
 	go runVerify(runCtx, svc, cfg, logger)
 
 	httpServer := &http.Server{
@@ -299,7 +306,7 @@ func runVerify(ctx context.Context, svc *service.Service, cfg config.Config, log
 	}
 }
 
-func runGC(ctx context.Context, svc *service.Service, cfg config.Config, logger *slog.Logger) {
+func runGC(ctx context.Context, svc *service.Service, p2pSvc *p2p.Service, cfg config.Config, logger *slog.Logger) {
 	if cfg.Storage.GCInterval <= 0 {
 		return
 	}
@@ -334,6 +341,15 @@ func runGC(ctx context.Context, svc *service.Service, cfg config.Config, logger 
 				"blob_files_deleted", report.BlobFilesDeleted,
 				"orphan_files", report.OrphanFilesFound,
 				"audit_pruned", report.AuditPruned)
+		}
+		if p2pSvc != nil && cfg.P2P.Enabled {
+			if removed, err := p2pSvc.CleanupExpiredPeers(ctx, time.Now().UTC().Add(-p2p.PeerCleanupGrace), 1000); err != nil {
+				if ctx.Err() == nil {
+					logger.Warn("p2p peer cleanup failed", "error", err)
+				}
+			} else if removed > 0 {
+				logger.Info("p2p peer cleanup", "peers_deleted", removed)
+			}
 		}
 		select {
 		case <-ctx.Done():

@@ -131,6 +131,21 @@ func (m *memRepo) DeleteP2PPeer(_ context.Context, id, owner uuid.UUID, all bool
 	return true, nil
 }
 
+func (m *memRepo) DeleteExpiredP2PPeers(_ context.Context, olderThan time.Time, limit int) (int64, error) {
+	var deleted int64
+	for id, p := range m.peers {
+		if p.ExpiresAt.Before(olderThan) {
+			delete(m.peers, id)
+			delete(m.peerBlobs, id)
+			deleted++
+			if deleted >= int64(limit) {
+				break
+			}
+		}
+	}
+	return deleted, nil
+}
+
 func (m *memRepo) ListP2PPeersForHash(_ context.Context, owner uuid.UUID, hash [32]byte, now time.Time, limit int) ([]domain.P2PPeer, error) {
 	out := make([]domain.P2PPeer, 0)
 	for id, p := range m.peers {
@@ -308,3 +323,21 @@ func TestShareManifestConsumesWhenPeersExist(t *testing.T) {
 		t.Fatalf("disabled share p2p error = %v", err)
 	}
 }
+
+func TestCleanupExpiredPeers(t *testing.T) {
+	svc, repo, file, _ := testService(t)
+	now := time.Now()
+	expired := domain.P2PPeer{ID: uuid.New(), OwnerID: file.OwnerID, ExpiresAt: now.Add(-48 * time.Hour)}
+	repo.peers[expired.ID] = expired
+	active := domain.P2PPeer{ID: uuid.New(), OwnerID: file.OwnerID, ExpiresAt: now.Add(time.Hour)}
+	repo.peers[active.ID] = active
+	deleted, err := svc.CleanupExpiredPeers(context.Background(), now.Add(-p2pCleanupTestGrace), 10)
+	if err != nil || deleted != 1 {
+		t.Fatalf("CleanupExpiredPeers = %d, %v", deleted, err)
+	}
+	if _, ok := repo.peers[active.ID]; !ok {
+		t.Fatal("active peer removed")
+	}
+}
+
+const p2pCleanupTestGrace = time.Hour

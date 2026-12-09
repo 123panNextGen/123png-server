@@ -24,6 +24,7 @@ import (
 	"github.com/123panNextGen/123png-server/internal/db"
 	"github.com/123panNextGen/123png-server/internal/domain"
 	"github.com/123panNextGen/123png-server/internal/logging"
+	"github.com/123panNextGen/123png-server/internal/p2p"
 	"github.com/123panNextGen/123png-server/internal/service"
 	"github.com/123panNextGen/123png-server/internal/storage/blob"
 	partstore "github.com/123panNextGen/123png-server/internal/storage/upload"
@@ -648,9 +649,16 @@ func cmdGC(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("dry_run=%v skipped=%v trash_purged=%d blob_rows_deleted=%d blob_files_deleted=%d orphan_files=%d orphan_files_deleted=%d uploads_deleted=%d audit_pruned=%d\n",
+	var p2pPeersDeleted int64
+	if !*dryRun && e.cfg.P2P.Enabled {
+		p2pPeersDeleted, err = e.repo.DeleteExpiredP2PPeers(ctx, time.Now().UTC().Add(-p2p.PeerCleanupGrace), *limit)
+		if err != nil {
+			return err
+		}
+	}
+	fmt.Printf("dry_run=%v skipped=%v trash_purged=%d blob_rows_deleted=%d blob_files_deleted=%d orphan_files=%d orphan_files_deleted=%d uploads_deleted=%d audit_pruned=%d p2p_peers_deleted=%d\n",
 		report.DryRun, report.Skipped, report.TrashPurged, report.BlobRowsDeleted, report.BlobFilesDeleted,
-		report.OrphanFilesFound, report.OrphanFilesDelete, report.UploadsDeleted, report.AuditPruned)
+		report.OrphanFilesFound, report.OrphanFilesDelete, report.UploadsDeleted, report.AuditPruned, p2pPeersDeleted)
 	return nil
 }
 
