@@ -60,6 +60,7 @@ type Repository interface {
 	RevokeShare(ctx context.Context, id, owner uuid.UUID, admin bool, now time.Time) (domain.Share, error)
 	GetShareByTokenHash(ctx context.Context, hash [32]byte) (domain.Share, domain.File, error)
 	ConsumeShareDownload(ctx context.Context, id uuid.UUID, now time.Time) (bool, error)
+	TryGCLease(ctx context.Context) (release func(), ok bool, err error)
 }
 
 // Spooler creates temporary files on the blob store filesystem.
@@ -820,6 +821,8 @@ type GCReport struct {
 	TrashPurged       int
 	AuditPruned       int64
 	DryRun            bool
+	// Skipped is true when another GC run holds the cross-instance lease.
+	Skipped bool
 }
 
 // GCOptions controls garbage collection.
@@ -855,6 +858,16 @@ func (s *Service) GC(ctx context.Context, opts GCOptions) (GCReport, error) {
 	if opts.Limit <= 0 {
 		opts.Limit = 1000
 	}
+	release, ok, err := s.repo.TryGCLease(ctx)
+	if err != nil {
+		return report, err
+	}
+	if !ok {
+		report.Skipped = true
+		s.logger.InfoContext(ctx, "garbage collection skipped: another run holds the lease")
+		return report, nil
+	}
+	defer release()
 	now := s.now()
 	cutoff := now.Add(-opts.Retention)
 

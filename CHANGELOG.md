@@ -11,6 +11,7 @@
 - 批量恢复接口 `POST /api/v1/files/batch-restore`。
 - `admin audit` 支持时间范围、actor/file/hash 过滤与 CSV 导出。
 - OpenAPI 3 规范 `docs/openapi.yaml`，附带路由/$ref/安全声明契约测试。
+- GC 跨实例 advisory lock 租约；并发 GC 返回 `skipped=true`。
 
 ### Planned
 

@@ -74,6 +74,8 @@ storage.example.com {
 
 保护窗口必须大于最慢的一次上传（含客户端慢速上传）。GC 与上传并发是安全的，但窗口过小会误删刚写入、尚未提交元数据的 Blob。
 
+GC 使用数据库 advisory lock 做跨实例互斥：同一时刻只有一个 GC 在跑，其余运行会输出 `skipped=true` 并正常退出。该租约只防止并发 GC，**不**使多个实例共享同一 `STORAGE_DIR` 变成受支持拓扑。
+
 ### 回收站与合规
 
 - 删除文件默认进入回收站（`STORAGE_TRASH_RETENTION`，默认 7 天）。回收站继续占用磁盘与 Blob 引用。

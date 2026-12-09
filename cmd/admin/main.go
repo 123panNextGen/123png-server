@@ -299,8 +299,8 @@ func cmdGC(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("dry_run=%v trash_purged=%d blob_rows_deleted=%d blob_files_deleted=%d orphan_files=%d orphan_files_deleted=%d audit_pruned=%d\n",
-		report.DryRun, report.TrashPurged, report.BlobRowsDeleted, report.BlobFilesDeleted,
+	fmt.Printf("dry_run=%v skipped=%v trash_purged=%d blob_rows_deleted=%d blob_files_deleted=%d orphan_files=%d orphan_files_deleted=%d audit_pruned=%d\n",
+		report.DryRun, report.Skipped, report.TrashPurged, report.BlobRowsDeleted, report.BlobFilesDeleted,
 		report.OrphanFilesFound, report.OrphanFilesDelete, report.AuditPruned)
 	return nil
 }

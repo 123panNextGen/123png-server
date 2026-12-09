@@ -685,6 +685,34 @@ func scanShare(row scanner) (domain.Share, error) {
 	return share, nil
 }
 
+// gcLeaseKey is the advisory lock key that serialises GC across instances.
+const gcLeaseKey int64 = 0x1230_0002
+
+// TryGCLease attempts to acquire the cross-instance garbage collection lease.
+// The returned release function must be called when GC finishes.
+func (s *Store) TryGCLease(ctx context.Context) (func(), bool, error) {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("acquire gc lease connection: %w", err)
+	}
+	var locked bool
+	if err := conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", gcLeaseKey).Scan(&locked); err != nil {
+		conn.Release()
+		return nil, false, fmt.Errorf("acquire gc lease: %w", err)
+	}
+	if !locked {
+		conn.Release()
+		return nil, false, nil
+	}
+	release := func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", gcLeaseKey)
+		conn.Release()
+	}
+	return release, true, nil
+}
+
 // StorageStats returns the total stored (on-disk) size of all blobs.
 func (s *Store) StorageStats(ctx context.Context) (int64, error) {
 	var total int64

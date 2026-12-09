@@ -88,6 +88,7 @@ internal/domain  → 仅 uuid + blob.Codec
 
 两种触发方式：`STORAGE_GC_INTERVAL` 后台协程、`admin gc`（可 `-dry-run`）。
 
+- **跨实例租约**：GC 启动前通过 `pg_try_advisory_lock` 获取租约；未获取到时返回 `skipped=true`，避免多实例/多任务并发 GC。
 - **过期回收站**：删除 `deleted_at` 早于 `STORAGE_TRASH_RETENTION` 的文件并回收 Blob（审计 outcome=expired）。
 - **无引用元数据**：删除 `ref_count = 0` 且早于保护窗口的行，同时删除物理文件。
 - **孤儿文件**：遍历目录，若文件在 DB 中无对应行且修改时间早于保护窗口，则删除。

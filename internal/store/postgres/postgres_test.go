@@ -45,7 +45,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	if _, err := db.Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `TRUNCATE files, blobs, api_keys RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE files, blobs, api_keys, shares, audit_events RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	return pool
@@ -446,4 +446,25 @@ func TestShares(t *testing.T) {
 	if _, _, err := repo.GetShareByTokenHash(ctx, auth.HashToken(token)); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after soft delete, got %v", err)
 	}
+}
+
+func TestGCLease(t *testing.T) {
+	pool := testPool(t)
+	repo := New(pool)
+	ctx := context.Background()
+
+	release, ok, err := repo.TryGCLease(ctx)
+	if err != nil || !ok {
+		t.Fatalf("first lease = %v, %v", ok, err)
+	}
+	if _, ok, err := repo.TryGCLease(ctx); err != nil || ok {
+		t.Fatalf("second lease should fail, got %v, %v", ok, err)
+	}
+	release()
+
+	release2, ok, err := repo.TryGCLease(ctx)
+	if err != nil || !ok {
+		t.Fatalf("lease after release = %v, %v", ok, err)
+	}
+	release2()
 }

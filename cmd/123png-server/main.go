@@ -248,11 +248,14 @@ func runGC(ctx context.Context, svc *service.Service, cfg config.Config, logger 
 			AuditRetention: cfg.Storage.AuditRetention,
 			Limit:          1000,
 		})
-		if err != nil {
+		switch {
+		case err != nil:
 			if ctx.Err() == nil {
 				logger.Warn("garbage collection failed", "error", err)
 			}
-		} else if report.BlobRowsDeleted > 0 || report.OrphanFilesFound > 0 || report.TrashPurged > 0 || report.AuditPruned > 0 {
+		case report.Skipped:
+			logger.Debug("garbage collection skipped: lease held elsewhere")
+		case report.BlobRowsDeleted > 0 || report.OrphanFilesFound > 0 || report.TrashPurged > 0 || report.AuditPruned > 0:
 			logger.Info("garbage collection run",
 				"trash_purged", report.TrashPurged,
 				"blob_rows_deleted", report.BlobRowsDeleted,

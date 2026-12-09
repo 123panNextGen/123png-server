@@ -23,11 +23,12 @@ import (
 
 // fakeRepo is an in-memory Repository used to test the service in isolation.
 type fakeRepo struct {
-	mu     sync.Mutex
-	files  map[uuid.UUID]domain.File
-	blobs  map[[32]byte]domain.Blob
-	audits []domain.AuditEvent
-	shares map[uuid.UUID]domain.Share
+	mu          sync.Mutex
+	files       map[uuid.UUID]domain.File
+	blobs       map[[32]byte]domain.Blob
+	audits      []domain.AuditEvent
+	shares      map[uuid.UUID]domain.Share
+	gcLeaseBusy bool
 }
 
 func newFakeRepo() *fakeRepo {
@@ -287,6 +288,15 @@ func (r *fakeRepo) ConsumeShareDownload(_ context.Context, id uuid.UUID, now tim
 	share.DownloadCount++
 	r.shares[id] = share
 	return true, nil
+}
+
+func (r *fakeRepo) TryGCLease(context.Context) (func(), bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.gcLeaseBusy {
+		return nil, false, nil
+	}
+	return func() {}, true, nil
 }
 
 func (r *fakeRepo) StorageStats(context.Context) (int64, error) {
@@ -1187,5 +1197,18 @@ func TestBatchRestore(t *testing.T) {
 	}
 	if _, err := e.svc.BatchRestore(context.Background(), p, nil); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("expected ErrInvalid, got %v", err)
+	}
+}
+
+func TestGCSkipsWhenLeaseHeld(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	e.repo.gcLeaseBusy = true
+	report, err := e.svc.GC(context.Background(), GCOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.Skipped {
+		t.Fatalf("expected skipped report, got %+v", report)
 	}
 }
