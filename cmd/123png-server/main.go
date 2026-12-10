@@ -125,6 +125,7 @@ func run() error {
 		TrashRetention:      cfg.Storage.TrashRetention,
 		AuditRetention:      cfg.Storage.AuditRetention,
 		Alerts:              alerts,
+		SharePasswordCost:   cfg.Auth.BcryptCost,
 	})
 	if err != nil {
 		return fmt.Errorf("init service: %w", err)

@@ -14,6 +14,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"github.com/123panNextGen/123png-server/internal/auth"
 	"github.com/123panNextGen/123png-server/internal/domain"
 	"github.com/123panNextGen/123png-server/internal/storage/blob"
@@ -308,7 +310,7 @@ func TestShareManifestConsumesWhenPeersExist(t *testing.T) {
 		TokenHash: auth.HashToken(token), MaxDownloads: 2, CreatedAt: time.Now().UTC(),
 	}
 	repo.shares[share.TokenHash] = share
-	view, err := svc.ManifestForShare(context.Background(), token, true)
+	view, err := svc.ManifestForShare(context.Background(), token, "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +321,7 @@ func TestShareManifestConsumesWhenPeersExist(t *testing.T) {
 		t.Fatalf("download count = %d", got)
 	}
 	svc.share = false
-	if _, err := svc.ManifestForShare(context.Background(), token, true); !errors.Is(err, ErrDisabled) {
+	if _, err := svc.ManifestForShare(context.Background(), token, "", true); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("disabled share p2p error = %v", err)
 	}
 }
@@ -341,3 +343,27 @@ func TestCleanupExpiredPeers(t *testing.T) {
 }
 
 const p2pCleanupTestGrace = time.Hour
+
+func TestShareManifestPassword(t *testing.T) {
+	svc, repo, file, _ := testService(t)
+	svc.share = true
+	token := "shr_" + strings.Repeat("b", 43)
+	hash, err := bcrypt.GenerateFromPassword([]byte("secret123"), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	share := domain.Share{
+		ID: uuid.New(), FileID: file.ID, OwnerID: file.OwnerID, TokenPrefix: "shr_bbbb",
+		TokenHash: auth.HashToken(token), PasswordHash: string(hash), CreatedAt: time.Now().UTC(),
+	}
+	repo.shares[share.TokenHash] = share
+	if _, err := svc.ManifestForShare(context.Background(), token, "", false); !errors.Is(err, domain.ErrSharePasswordRequired) {
+		t.Fatalf("missing password error = %v", err)
+	}
+	if _, err := svc.ManifestForShare(context.Background(), token, "wrong", false); !errors.Is(err, domain.ErrSharePasswordInvalid) {
+		t.Fatalf("wrong password error = %v", err)
+	}
+	if _, err := svc.ManifestForShare(context.Background(), token, "secret123", false); err != nil {
+		t.Fatalf("correct password error = %v", err)
+	}
+}

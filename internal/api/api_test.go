@@ -294,6 +294,9 @@ func (f *fakeService) CreateShare(_ context.Context, req service.CreateShareRequ
 		ID: uuid.New(), FileID: file.ID, OwnerID: req.Principal.KeyID,
 		TokenPrefix: prefix, TokenHash: hash, MaxDownloads: req.MaxDownloads, CreatedAt: now,
 	}
+	if req.Password != "" {
+		share.PasswordHash = "fake-password-hash"
+	}
 	if req.ExpiresIn > 0 {
 		expires := now.Add(req.ExpiresIn)
 		share.ExpiresAt = &expires
@@ -337,7 +340,7 @@ func (f *fakeService) RevokeShare(_ context.Context, p auth.Principal, id uuid.U
 	return share, nil
 }
 
-func (f *fakeService) DownloadShared(_ context.Context, token string, consume bool) (service.SharedDownload, error) {
+func (f *fakeService) DownloadShared(_ context.Context, token, password string, consume bool) (service.SharedDownload, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	hash := auth.HashToken(token)
@@ -354,6 +357,14 @@ func (f *fakeService) DownloadShared(_ context.Context, token string, consume bo
 	}
 	if !share.Active(time.Now().UTC()) {
 		return service.SharedDownload{}, domain.ErrGone
+	}
+	if share.HasPassword() {
+		if password == "" {
+			return service.SharedDownload{}, domain.ErrSharePasswordRequired
+		}
+		if password != "secret123" {
+			return service.SharedDownload{}, domain.ErrSharePasswordInvalid
+		}
 	}
 	file, ok := f.files[share.FileID]
 	if !ok || file.DeletedAt != nil {
@@ -1345,8 +1356,15 @@ type shareCreateResponse struct {
 }
 
 func (a *testAPI) publicRequest(t *testing.T, method, path string) *httptest.ResponseRecorder {
+	return a.publicRequestHeaders(t, method, path, nil)
+}
+
+func (a *testAPI) publicRequestHeaders(t *testing.T, method, path string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, nil)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	rec := httptest.NewRecorder()
 	a.server.Handler().ServeHTTP(rec, req)
 	return rec
@@ -1424,6 +1442,51 @@ func TestShareLinks(t *testing.T) {
 	}
 	if rec = api.publicRequest(t, http.MethodGet, created.URL); rec.Code != http.StatusGone {
 		t.Fatalf("revoked share = %d", rec.Code)
+	}
+}
+
+func TestSharePasswordProtection(t *testing.T) {
+	t.Parallel()
+	api := newTestAPI(t, testAPIOptions{})
+	rec := api.request(t, http.MethodPost, "/api/v1/files", bytes.NewReader([]byte("protected")), map[string]string{
+		"X-File-Name": "protected.txt",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload = %d", rec.Code)
+	}
+	file := decodeJSON[fileResponse](t, rec)
+	body, _ := json.Marshal(map[string]any{"password": "secret123", "max_downloads": 3})
+	rec = api.request(t, http.MethodPost, "/api/v1/files/"+file.ID.String()+"/shares", bytes.NewReader(body), nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create protected share = %d body=%s", rec.Code, rec.Body.String())
+	}
+	created := decodeJSON[shareCreateResponse](t, rec)
+	if !created.Share.PasswordProtected {
+		t.Fatal("password_protected should be true")
+	}
+	if bytes.Contains(rec.Body.Bytes(), []byte("secret123")) {
+		t.Fatal("password leaked in response")
+	}
+
+	rec = api.publicRequest(t, http.MethodHead, created.URL)
+	if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") == "" {
+		t.Fatalf("missing password HEAD = %d headers=%v", rec.Code, rec.Header())
+	}
+	rec = api.publicRequestHeaders(t, http.MethodHead, created.URL, map[string]string{"X-Share-Password": "wrong"})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong password HEAD = %d", rec.Code)
+	}
+	rec = api.publicRequestHeaders(t, http.MethodHead, created.URL, map[string]string{"X-Share-Password": "secret123"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("correct password HEAD = %d", rec.Code)
+	}
+	rec = api.publicRequestHeaders(t, http.MethodGet, created.URL, map[string]string{"X-Share-Password": "secret123"})
+	if rec.Code != http.StatusOK || rec.Body.String() != "protected" {
+		t.Fatalf("correct password GET = %d %q", rec.Code, rec.Body.String())
+	}
+	rec = api.publicRequest(t, http.MethodGet, created.URL)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing password GET = %d", rec.Code)
 	}
 }
 

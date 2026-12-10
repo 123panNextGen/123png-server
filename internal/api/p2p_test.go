@@ -17,9 +17,10 @@ import (
 )
 
 type fakeP2P struct {
-	enabled bool
-	peer    domain.P2PPeer
-	view    p2pkg.Manifest
+	enabled       bool
+	peer          domain.P2PPeer
+	view          p2pkg.Manifest
+	sharePassword string
 }
 
 func (f *fakeP2P) Enabled() bool           { return f.enabled }
@@ -41,7 +42,15 @@ func (f *fakeP2P) ListPeers(_ context.Context, _ auth.Principal, _ int) ([]domai
 func (f *fakeP2P) ManifestForFile(_ context.Context, _ auth.Principal, _ uuid.UUID) (p2pkg.Manifest, error) {
 	return f.view, nil
 }
-func (f *fakeP2P) ManifestForShare(_ context.Context, _ string, _ bool) (p2pkg.Manifest, error) {
+func (f *fakeP2P) ManifestForShare(_ context.Context, _, password string, _ bool) (p2pkg.Manifest, error) {
+	if f.sharePassword != "" {
+		if password == "" {
+			return p2pkg.Manifest{}, domain.ErrSharePasswordRequired
+		}
+		if password != f.sharePassword {
+			return p2pkg.Manifest{}, domain.ErrSharePasswordInvalid
+		}
+	}
 	return f.view, nil
 }
 
@@ -109,5 +118,28 @@ func TestP2PDisabled(t *testing.T) {
 	rec := api.request(t, http.MethodGet, "/api/v1/p2p/peers", nil, nil)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSharedP2PPassword(t *testing.T) {
+	t.Parallel()
+	api := newTestAPI(t, testAPIOptions{})
+	api.server.p2p = &fakeP2P{
+		enabled: true, sharePassword: "secret123",
+		view: p2pkg.Manifest{FileID: uuid.New(), Hash: [32]byte{1}, Size: 4, ChunkSize: 4, ChunkCount: 1},
+	}
+	rec := api.publicRequest(t, http.MethodGet, "/api/v1/shares/shr_token/p2p")
+	if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") == "" {
+		t.Fatalf("missing password = %d headers=%v", rec.Code, rec.Header())
+	}
+	rec = api.publicRequestHeaders(t, http.MethodGet, "/api/v1/shares/shr_token/p2p",
+		map[string]string{"X-Share-Password": "wrong"})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong password = %d", rec.Code)
+	}
+	rec = api.publicRequestHeaders(t, http.MethodGet, "/api/v1/shares/shr_token/p2p",
+		map[string]string{"X-Share-Password": "secret123"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("correct password = %d body=%s", rec.Code, rec.Body.String())
 	}
 }

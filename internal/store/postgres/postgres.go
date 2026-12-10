@@ -1138,10 +1138,10 @@ func scanUploadSession(row scanner) (domain.UploadSession, error) {
 // CreateShare inserts a signed share link record.
 func (s *Store) CreateShare(ctx context.Context, share domain.Share) error {
 	_, err := s.pool.Exec(ctx, `INSERT INTO shares
-		(id, file_id, owner_id, token_hash, token_prefix, expires_at, max_downloads, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		(id, file_id, owner_id, token_hash, token_prefix, expires_at, max_downloads, created_at, password_hash)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''))`,
 		share.ID, share.FileID, share.OwnerID, shareTokenHash(share), share.TokenPrefix,
-		share.ExpiresAt, share.MaxDownloads, share.CreatedAt)
+		share.ExpiresAt, share.MaxDownloads, share.CreatedAt, share.PasswordHash)
 	if err != nil {
 		return fmt.Errorf("insert share: %w", err)
 	}
@@ -1215,7 +1215,7 @@ func (s *Store) RevokeShare(ctx context.Context, id, owner uuid.UUID, admin bool
 func (s *Store) GetShareByTokenHash(ctx context.Context, hash [32]byte) (domain.Share, domain.File, error) {
 	row := s.pool.QueryRow(ctx, `SELECT
 			s.id, s.file_id, s.owner_id, s.token_prefix, s.expires_at, s.max_downloads,
-			s.download_count, s.created_at, s.revoked_at,
+			s.download_count, s.created_at, s.revoked_at, COALESCE(s.password_hash, ''),
 			f.id, f.owner_id, f.name, f.content_type, f.size_bytes, f.blob_hash, f.created_at, f.deleted_at
 		FROM shares s JOIN files f ON f.id = s.file_id
 		WHERE s.token_hash = $1 AND f.deleted_at IS NULL`, hash[:])
@@ -1228,7 +1228,7 @@ func (s *Store) GetShareByTokenHash(ctx context.Context, hash [32]byte) (domain.
 	)
 	err := row.Scan(&share.ID, &share.FileID, &share.OwnerID, &share.TokenPrefix,
 		&expires, &share.MaxDownloads, &share.DownloadCount, &share.CreatedAt, &revoked,
-		&file.ID, &file.OwnerID, &file.Name, &file.ContentType, &file.Size, &hashBytes, &file.CreatedAt, &file.DeletedAt)
+		&share.PasswordHash, &file.ID, &file.OwnerID, &file.Name, &file.ContentType, &file.Size, &hashBytes, &file.CreatedAt, &file.DeletedAt)
 	if err == nil {
 		copy(file.Hash[:], hashBytes)
 	}
@@ -1257,17 +1257,21 @@ func (s *Store) ConsumeShareDownload(ctx context.Context, id uuid.UUID, now time
 	return tag.RowsAffected() > 0, nil
 }
 
-const shareColumns = `id, file_id, owner_id, token_prefix, expires_at, max_downloads, download_count, created_at, revoked_at`
+const shareColumns = `id, file_id, owner_id, token_prefix, expires_at, max_downloads, download_count, created_at, revoked_at, COALESCE(password_hash, '')`
 
 func scanShare(row scanner) (domain.Share, error) {
 	var (
-		share   domain.Share
-		expires *time.Time
-		revoked *time.Time
+		share    domain.Share
+		expires  *time.Time
+		revoked  *time.Time
+		password *string
 	)
 	if err := row.Scan(&share.ID, &share.FileID, &share.OwnerID, &share.TokenPrefix,
-		&expires, &share.MaxDownloads, &share.DownloadCount, &share.CreatedAt, &revoked); err != nil {
+		&expires, &share.MaxDownloads, &share.DownloadCount, &share.CreatedAt, &revoked, &password); err != nil {
 		return domain.Share{}, err
+	}
+	if password != nil {
+		share.PasswordHash = *password
 	}
 	share.ExpiresAt = expires
 	share.RevokedAt = revoked

@@ -38,15 +38,16 @@ type listResponse struct {
 }
 
 type shareResponse struct {
-	ID            uuid.UUID  `json:"id"`
-	FileID        uuid.UUID  `json:"file_id"`
-	TokenPrefix   string     `json:"token_prefix"`
-	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
-	MaxDownloads  int64      `json:"max_downloads"`
-	DownloadCount int64      `json:"download_count"`
-	CreatedAt     time.Time  `json:"created_at"`
-	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
-	Active        bool       `json:"active"`
+	ID                uuid.UUID  `json:"id"`
+	FileID            uuid.UUID  `json:"file_id"`
+	TokenPrefix       string     `json:"token_prefix"`
+	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	MaxDownloads      int64      `json:"max_downloads"`
+	DownloadCount     int64      `json:"download_count"`
+	PasswordProtected bool       `json:"password_protected"`
+	CreatedAt         time.Time  `json:"created_at"`
+	RevokedAt         *time.Time `json:"revoked_at,omitempty"`
+	Active            bool       `json:"active"`
 }
 
 func toShareResponse(s domain.Share, now time.Time) shareResponse {
@@ -60,15 +61,16 @@ func toShareResponse(s domain.Share, now time.Time) shareResponse {
 		revoked = &t
 	}
 	return shareResponse{
-		ID:            s.ID,
-		FileID:        s.FileID,
-		TokenPrefix:   s.TokenPrefix,
-		ExpiresAt:     expires,
-		MaxDownloads:  s.MaxDownloads,
-		DownloadCount: s.DownloadCount,
-		CreatedAt:     s.CreatedAt.UTC(),
-		RevokedAt:     revoked,
-		Active:        s.Active(now),
+		ID:                s.ID,
+		FileID:            s.FileID,
+		TokenPrefix:       s.TokenPrefix,
+		ExpiresAt:         expires,
+		MaxDownloads:      s.MaxDownloads,
+		DownloadCount:     s.DownloadCount,
+		PasswordProtected: s.HasPassword(),
+		CreatedAt:         s.CreatedAt.UTC(),
+		RevokedAt:         revoked,
+		Active:            s.Active(now),
 	}
 }
 
@@ -139,6 +141,10 @@ func classify(err error) (status int, code, msg string) {
 		return http.StatusRequestEntityTooLarge, "too_large", "request body exceeds the upload limit"
 	case errors.Is(err, p2pkg.ErrDisabled):
 		return http.StatusNotFound, "p2p_disabled", "p2p is not enabled"
+	case errors.Is(err, domain.ErrSharePasswordRequired):
+		return http.StatusUnauthorized, "share_password_required", "a share password is required"
+	case errors.Is(err, domain.ErrSharePasswordInvalid):
+		return http.StatusUnauthorized, "share_password_invalid", "share password is incorrect"
 	case errors.Is(err, domain.ErrGone):
 		return http.StatusGone, "gone", err.Error()
 	case errors.Is(err, domain.ErrQuota):

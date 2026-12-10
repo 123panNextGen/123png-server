@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/123panNextGen/123png-server/internal/auth"
 	"github.com/123panNextGen/123png-server/internal/domain"
@@ -333,7 +334,7 @@ func (s *Service) ManifestForFile(ctx context.Context, p auth.Principal, fileID 
 // ManifestForShare returns a manifest for a public share. When at least one
 // peer ticket can be issued, consume=true atomically consumes one download;
 // the caller should fall back to the normal share endpoint if P2P fails.
-func (s *Service) ManifestForShare(ctx context.Context, token string, consume bool) (Manifest, error) {
+func (s *Service) ManifestForShare(ctx context.Context, token, password string, consume bool) (Manifest, error) {
 	if !s.Enabled() || !s.share {
 		return Manifest{}, ErrDisabled
 	}
@@ -346,6 +347,9 @@ func (s *Service) ManifestForShare(ctx context.Context, token string, consume bo
 	}
 	if !share.Active(s.now()) {
 		return Manifest{}, fmt.Errorf("%w: share link is no longer valid", domain.ErrGone)
+	}
+	if err := verifySharePassword(share, password); err != nil {
+		return Manifest{}, err
 	}
 	view, err := s.manifestForFile(ctx, file)
 	if err != nil {
@@ -493,6 +497,19 @@ func (s *Service) computeManifest(ctx context.Context, file domain.File) (domain
 		Hash: file.Hash, ChunkSize: s.chunk, ChunkCount: count,
 		Hashes: hashes, CreatedAt: s.now().UTC(),
 	}, nil
+}
+
+func verifySharePassword(share domain.Share, password string) error {
+	if !share.HasPassword() {
+		return nil
+	}
+	if password == "" {
+		return domain.ErrSharePasswordRequired
+	}
+	if bcrypt.CompareHashAndPassword([]byte(share.PasswordHash), []byte(password)) != nil {
+		return domain.ErrSharePasswordInvalid
+	}
+	return nil
 }
 
 func (s *Service) normalizePeer(ctx context.Context, req RegisterPeerRequest, owner uuid.UUID) (string, string, [32]byte, []domain.P2PPeerBlob, error) {

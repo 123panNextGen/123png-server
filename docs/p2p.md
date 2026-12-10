@@ -106,7 +106,7 @@ Authorization: Bearer <token>
 - Manifest 首次请求时由服务器流式读取明文 Blob 计算，随后写入 `p2p_manifests` 缓存；并发请求可能重复计算一次，但不会产生不一致。
 - `chunk_size` 由 `P2P_CHUNK_SIZE` 决定；已有 manifest 固定当时的 chunk size。
 - 只返回**同一所有者**且未过期的 peer；当前不跨用户路由。
-- 公共分享的 manifest 默认关闭；启用 `P2P_SHARE_ENABLED=true` 后使用 `GET /api/v1/shares/{token}/p2p`。存在 peer 时该请求会消耗一次分享下载额度；P2P 失败后回退普通分享下载可能再消耗一次（见“已知限制”）。
+- 公共分享的 manifest 默认关闭；启用 `P2P_SHARE_ENABLED=true` 后使用 `GET /api/v1/shares/{token}/p2p`。受密码保护的分享还需 `X-Share-Password`。存在 peer 时该请求会消耗一次分享下载额度；P2P 失败后回退普通分享下载可能再消耗一次（见“已知限制”）。
 
 ### 3. 票据与密钥包装
 

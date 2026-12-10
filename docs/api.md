@@ -378,11 +378,12 @@ Content-Type: application/json
 POST /api/v1/files/{id}/shares
 Content-Type: application/json
 
-{"expires_in_seconds": 86400, "max_downloads": 10}
+{"expires_in_seconds": 86400, "max_downloads": 10, "password": "optional-8-72-bytes"}
 ```
 
 - `expires_in_seconds`：可选，`0`/省略表示永不过期；上限 10 年。
 - `max_downloads`：可选，`0` 表示不限；上限 10 亿。
+- `password`：可选，8–72 字节；启用后下载与 P2P manifest 需要 `X-Share-Password`。
 - 仅文件所有者或 `admin` 可创建；回收站中的文件返回 `409`。
 - `201 Created`：
 
@@ -391,7 +392,8 @@ Content-Type: application/json
   "share": {
     "id": "…", "file_id": "…", "token_prefix": "shr_ab12cd34",
     "expires_at": "2026-12-07T00:00:00Z", "max_downloads": 10,
-    "download_count": 0, "created_at": "…", "active": true
+    "download_count": 0, "password_protected": false,
+    "created_at": "…", "active": true
   },
   "token": "shr_…",
   "url": "/api/v1/shares/shr_…/content"
@@ -399,6 +401,18 @@ Content-Type: application/json
 ```
 
 > 令牌只返回这一次；丢失后需重新创建。
+
+### 分享密码
+
+创建时可传可选 `password`（8–72 字节）。服务端只保存 bcrypt 哈希，响应与列表仅返回 `password_protected`，不返回密码。
+
+受保护分享的 `GET/HEAD /api/v1/shares/{token}/content` 和 `GET /api/v1/shares/{token}/p2p` 都必须带：
+
+```http
+X-Share-Password: <明文密码>
+```
+
+缺失返回 `401 share_password_required`，错误返回 `401 share_password_invalid`（带 `WWW-Authenticate: Share realm="123png"`）。密码错误与缺失都计入公开分享 IP 限流。
 
 ### 公开下载
 
@@ -408,7 +422,7 @@ HEAD /api/v1/shares/{token}/content
 ```
 
 - 无需认证；支持 `ETag`/`If-None-Match`、单段 `Range`、`HEAD`。
-- `HEAD` 不消耗下载次数；`GET` 成功后原子递增计数。
+- `HEAD` 不消耗下载次数；`GET` 成功后原子递增计数。密码保护的分享在 HEAD 时也必须提供密码。
 - 过期、撤销或次数耗尽返回 `410 Gone`；令牌无效返回 `404`。
 - 文件进入回收站后链接立即不可用（`404`）；恢复后重新可用。
 - 公开下载按来源 IP 复用令牌桶限流（与 API Key 共享速率配置）。

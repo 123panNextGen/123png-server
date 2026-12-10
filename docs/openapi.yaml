@@ -740,6 +740,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: X-Share-Password
+          in: header
+          required: false
+          schema:
+            type: string
+          description: Required when the share is password protected.
       responses:
         "200":
           description: Full content
@@ -987,6 +993,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: X-Share-Password
+          in: header
+          required: false
+          schema:
+            type: string
+          description: Required when the share is password protected.
       responses:
         "200":
           description: Full content
@@ -1004,6 +1016,16 @@ paths:
                 format: binary
         "304":
           description: Not modified
+        "401":
+          description: Share password required or incorrect
+          headers:
+            WWW-Authenticate:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           $ref: "#/components/responses/NotFound"
         "410":
@@ -1020,6 +1042,12 @@ paths:
       tags: [shares]
       summary: Fetch share content headers without consuming the download budget
       security: []
+      parameters:
+        - name: X-Share-Password
+          in: header
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           description: Content metadata
@@ -1027,6 +1055,16 @@ paths:
           description: Partial content metadata
         "304":
           description: Not modified
+        "401":
+          description: Share password required or incorrect
+          headers:
+            WWW-Authenticate:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           $ref: "#/components/responses/NotFound"
         "410":
@@ -1169,6 +1207,12 @@ paths:
     get:
       tags: [p2p]
       summary: Get a chunk manifest and signed peer tickets through a share link
+      parameters:
+        - name: X-Share-Password
+          in: header
+          required: false
+          schema:
+            type: string
       description: |
         When at least one peer ticket is available this consumes one share
         download. Clients should fall back to the normal share endpoint if
@@ -1181,6 +1225,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/P2PManifest"
+        "401":
+          description: Share password required or incorrect
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           $ref: "#/components/responses/NotFound"
         "410":
@@ -1473,6 +1523,9 @@ components:
         download_count:
           type: integer
           format: int64
+        password_protected:
+          type: boolean
+          description: Whether downloads/P2P manifests require X-Share-Password.
         created_at:
           type: string
           format: date-time
@@ -1508,6 +1561,11 @@ components:
           minimum: 0
           default: 0
           description: 0 means unlimited (max 1 billion).
+        password:
+          type: string
+          minLength: 8
+          maxLength: 72
+          description: Optional bcrypt-protected password (8-72 bytes). Send via X-Share-Password on download. Never returned.
     InstantUploadRequest:
       type: object
       required: [hash, name]

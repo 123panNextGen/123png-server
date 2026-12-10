@@ -42,7 +42,7 @@ type Service interface {
 	CreateShare(ctx context.Context, req service.CreateShareRequest) (service.ShareResult, error)
 	ListShares(ctx context.Context, p auth.Principal, fileID *uuid.UUID, limit int) ([]domain.Share, error)
 	RevokeShare(ctx context.Context, p auth.Principal, id uuid.UUID) (domain.Share, error)
-	DownloadShared(ctx context.Context, token string, consume bool) (service.SharedDownload, error)
+	DownloadShared(ctx context.Context, token, password string, consume bool) (service.SharedDownload, error)
 	CreateMultipart(ctx context.Context, req service.CreateMultipartRequest) (domain.UploadSession, error)
 	UploadMultipartPart(ctx context.Context, req service.UploadPartRequest) (domain.UploadPart, error)
 	GetMultipart(ctx context.Context, p auth.Principal, id uuid.UUID) (service.MultipartView, error)
@@ -61,7 +61,7 @@ type P2PService interface {
 	DeletePeer(ctx context.Context, p auth.Principal, id uuid.UUID) error
 	ListPeers(ctx context.Context, p auth.Principal, limit int) ([]domain.P2PPeer, error)
 	ManifestForFile(ctx context.Context, p auth.Principal, fileID uuid.UUID) (p2pkg.Manifest, error)
-	ManifestForShare(ctx context.Context, token string, consume bool) (p2pkg.Manifest, error)
+	ManifestForShare(ctx context.Context, token, password string, consume bool) (p2pkg.Manifest, error)
 }
 
 // AccountService is the user/account use-case interface required by the API.
@@ -548,8 +548,11 @@ func (s *Server) handleSharedDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	token := r.PathValue("token")
 	consume := r.Method != http.MethodHead
-	dl, err := s.svc.DownloadShared(r.Context(), token, consume)
+	dl, err := s.svc.DownloadShared(r.Context(), token, r.Header.Get("X-Share-Password"), consume)
 	if err != nil {
+		if errors.Is(err, domain.ErrSharePasswordRequired) || errors.Is(err, domain.ErrSharePasswordInvalid) {
+			w.Header().Set("WWW-Authenticate", `Share realm="123png"`)
+		}
 		s.fail(w, r, err)
 		return
 	}
@@ -560,6 +563,7 @@ func (s *Server) handleSharedDownload(w http.ResponseWriter, r *http.Request) {
 type createShareRequest struct {
 	ExpiresInSeconds *int64 `json:"expires_in_seconds"`
 	MaxDownloads     int64  `json:"max_downloads"`
+	Password         string `json:"password"`
 }
 
 func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
@@ -585,6 +589,7 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
 		FileID:       id,
 		ExpiresIn:    expiresIn,
 		MaxDownloads: req.MaxDownloads,
+		Password:     req.Password,
 	})
 	if err != nil {
 		s.fail(w, r, err)

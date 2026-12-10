@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"time"
 
@@ -179,8 +180,14 @@ func (s *Server) handleSharedP2P(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many requests")
 		return
 	}
-	view, err := s.p2p.ManifestForShare(r.Context(), r.PathValue("token"), r.Method != http.MethodHead)
+	view, err := s.p2p.ManifestForShare(
+		r.Context(), r.PathValue("token"), r.Header.Get("X-Share-Password"),
+		r.Method != http.MethodHead,
+	)
 	if err != nil {
+		if errors.Is(err, domain.ErrSharePasswordRequired) || errors.Is(err, domain.ErrSharePasswordInvalid) {
+			w.Header().Set("WWW-Authenticate", `Share realm="123png"`)
+		}
 		s.fail(w, r, err)
 		return
 	}

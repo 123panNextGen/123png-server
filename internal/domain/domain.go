@@ -28,6 +28,10 @@ var (
 	// exhausted. It is distinct from ErrNotFound so token holders get a useful
 	// 410 response without revealing other content.
 	ErrGone = errors.New("gone")
+	// ErrSharePasswordRequired indicates a protected share without a password.
+	ErrSharePasswordRequired = errors.New("share password required")
+	// ErrSharePasswordInvalid indicates a wrong password for a protected share.
+	ErrSharePasswordInvalid = errors.New("share password invalid")
 )
 
 // File is a logical file entry. Multiple files may reference the same Blob.
@@ -98,6 +102,7 @@ const (
 	ActionShareCreate   = "share.create"
 	ActionShareRevoke   = "share.revoke"
 	ActionShareDownload = "share.download"
+	ActionShareUnlock   = "share.unlock"
 	ActionUserRegister  = "user.register"
 	ActionUserLogin     = "user.login"
 	ActionUserLogout    = "user.logout"
@@ -120,13 +125,19 @@ type Share struct {
 	TokenPrefix string
 	// TokenHash is the SHA-256 of the plaintext token. It is populated by the
 	// service for persistence and never exposed by the API.
-	TokenHash     [32]byte
+	TokenHash [32]byte
+	// PasswordHash is a bcrypt hash for protected shares. It is never exposed
+	// by the API and is empty for unprotected links.
+	PasswordHash  string
 	ExpiresAt     *time.Time
 	MaxDownloads  int64
 	DownloadCount int64
 	CreatedAt     time.Time
 	RevokedAt     *time.Time
 }
+
+// HasPassword reports whether the share requires a password.
+func (s Share) HasPassword() bool { return s.PasswordHash != "" }
 
 // Active reports whether the share may serve a download at now.
 func (s Share) Active(now time.Time) bool {

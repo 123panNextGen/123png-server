@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/123panNextGen/123png-server/internal/alert"
 	"github.com/123panNextGen/123png-server/internal/auth"
@@ -133,6 +134,10 @@ type Options struct {
 	AuditRetention time.Duration
 	// Alerts optionally delivers selected audit events to a webhook.
 	Alerts *alert.Dispatcher
+
+	// SharePasswordCost is the bcrypt cost for optional share passwords.
+	// Zero uses 12.
+	SharePasswordCost int
 }
 
 // Service implements the file use cases.
@@ -148,6 +153,7 @@ type Service struct {
 	bufPool    sync.Pool
 	alerts     *alert.Dispatcher
 	logger     *slog.Logger
+	shareCost  int
 	metrics    *metrics.Registry
 	now        func() time.Time
 	newID      func() uuid.UUID
@@ -223,6 +229,7 @@ func New(opts Options) (*Service, error) {
 		trashTTL:     opts.TrashRetention,
 		auditTTL:     opts.AuditRetention,
 		alerts:       opts.Alerts,
+		shareCost:    opts.SharePasswordCost,
 	}
 	if s.trashTTL <= 0 {
 		s.trashTTL = 7 * 24 * time.Hour
@@ -235,6 +242,12 @@ func New(opts Options) (*Service, error) {
 	}
 	if s.maxUploads <= 0 {
 		s.maxUploads = 20
+	}
+	if s.shareCost == 0 {
+		s.shareCost = 12
+	}
+	if s.shareCost < 4 || s.shareCost > 16 {
+		return nil, fmt.Errorf("service: SharePasswordCost must be between 4 and 16")
 	}
 	s.bufPool.New = func() any {
 		b := make([]byte, 64<<10)
@@ -1189,6 +1202,7 @@ type CreateShareRequest struct {
 	FileID       uuid.UUID
 	ExpiresIn    time.Duration // 0 means the link never expires
 	MaxDownloads int64         // 0 means unlimited
+	Password     string        // optional bcrypt-protected share password
 }
 
 // ShareResult contains the share metadata and the plaintext token, which is
@@ -1205,6 +1219,11 @@ func (s *Service) CreateShare(ctx context.Context, req CreateShareRequest) (Shar
 	}
 	if req.MaxDownloads < 0 || req.MaxDownloads > MaxShareDownloads {
 		return ShareResult{}, fmt.Errorf("%w: max_downloads must be between 0 and %d", domain.ErrInvalid, MaxShareDownloads)
+	}
+	if req.Password != "" {
+		if len(req.Password) < 8 || len(req.Password) > 72 {
+			return ShareResult{}, fmt.Errorf("%w: share password must be 8-72 bytes", domain.ErrInvalid)
+		}
 	}
 	file, err := s.repo.GetFile(ctx, req.FileID)
 	if err != nil {
@@ -1229,6 +1248,13 @@ func (s *Service) CreateShare(ctx context.Context, req CreateShareRequest) (Shar
 		TokenHash:    hash,
 		MaxDownloads: req.MaxDownloads,
 		CreatedAt:    now,
+	}
+	if req.Password != "" {
+		passwordHash, err := bcrypt.GenerateFromPassword([]byte(req.Password), s.shareCost)
+		if err != nil {
+			return ShareResult{}, fmt.Errorf("hash share password: %w", err)
+		}
+		share.PasswordHash = string(passwordHash)
 	}
 	if req.ExpiresIn > 0 {
 		expires := now.Add(req.ExpiresIn)
@@ -1276,7 +1302,7 @@ type SharedDownload struct {
 // DownloadShared resolves a public share token and opens the payload. When
 // consume is true the download counter is incremented atomically and the link
 // becomes invalid once its limit is reached. HEAD requests pass consume=false.
-func (s *Service) DownloadShared(ctx context.Context, token string, consume bool) (sd SharedDownload, err error) {
+func (s *Service) DownloadShared(ctx context.Context, token, password string, consume bool) (sd SharedDownload, err error) {
 	defer func() {
 		if err != nil {
 			s.observe(s.shareFailed)
@@ -1294,6 +1320,9 @@ func (s *Service) DownloadShared(ctx context.Context, token string, consume bool
 	now := s.now()
 	if !share.Active(now) {
 		return SharedDownload{}, fmt.Errorf("%w: share link is no longer valid", domain.ErrGone)
+	}
+	if err := s.verifySharePassword(share, password); err != nil {
+		return SharedDownload{}, err
 	}
 	if consume {
 		ok, err := s.repo.ConsumeShareDownload(ctx, share.ID, now)
@@ -1319,6 +1348,19 @@ func (s *Service) DownloadShared(ctx context.Context, token string, consume bool
 	}
 	s.audit(ctx, auth.Principal{UserID: share.OwnerID, Username: "share"}, domain.ActionShareDownload, "shared", &file)
 	return SharedDownload{Share: share, File: file, Body: body, Codec: desc.Codec}, nil
+}
+
+func (s *Service) verifySharePassword(share domain.Share, password string) error {
+	if !share.HasPassword() {
+		return nil
+	}
+	if password == "" {
+		return domain.ErrSharePasswordRequired
+	}
+	if bcrypt.CompareHashAndPassword([]byte(share.PasswordHash), []byte(password)) != nil {
+		return domain.ErrSharePasswordInvalid
+	}
+	return nil
 }
 
 // BatchRestoreResult reports per-file outcomes for a batch restore.

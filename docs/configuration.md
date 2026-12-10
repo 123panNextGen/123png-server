@@ -99,7 +99,7 @@ P2P 默认关闭；启用前请阅读 [P2P 设计与安全](p2p.md)。所有 pee
 | `AUTH_RATE_LIMIT_RPS` | `50` | 每用户每秒令牌数；`0` 禁用限流 |
 | `AUTH_RATE_LIMIT_BURST` | `100` | 每用户突发容量；限流开启时必须 > 0 |
 
-> 吊销 Key 后最长需 `AUTH_CACHE_TTL` 才生效（缓存）。需要立即生效时重启服务或等待 TTL 自然过期。
+> 分享密码使用 bcrypt，工作因子复用 `AUTH_BCRYPT_COST`。吊销 Key 后最长需 `AUTH_CACHE_TTL` 才生效（缓存）。需要立即生效时重启服务或等待 TTL 自然过期。
 
 ## 日志
 

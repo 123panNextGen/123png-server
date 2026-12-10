@@ -460,7 +460,8 @@ func TestShares(t *testing.T) {
 	expires := now.Add(time.Hour)
 	share := domain.Share{
 		ID: uuid.New(), FileID: file.ID, OwnerID: owner.ID, TokenPrefix: prefix,
-		TokenHash: tokenHash, ExpiresAt: &expires, MaxDownloads: 1, CreatedAt: now,
+		TokenHash: tokenHash, PasswordHash: "bcrypt-hash-placeholder-20", ExpiresAt: &expires,
+		MaxDownloads: 1, CreatedAt: now,
 	}
 	if err := repo.CreateShare(ctx, share); err != nil {
 		t.Fatalf("CreateShare: %v", err)
@@ -481,7 +482,7 @@ func TestShares(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetShareByTokenHash: %v", err)
 	}
-	if gotShare.ID != share.ID || gotFile.ID != file.ID {
+	if gotShare.ID != share.ID || gotFile.ID != file.ID || gotShare.PasswordHash != share.PasswordHash {
 		t.Fatalf("resolved share/file = %+v %+v", gotShare, gotFile)
 	}
 

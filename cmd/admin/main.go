@@ -635,6 +635,7 @@ func cmdGC(args []string) error {
 		AllowedContentTypes: e.cfg.Upload.AllowedContentTypes,
 		TrashRetention:      e.cfg.Storage.TrashRetention,
 		AuditRetention:      e.cfg.Storage.AuditRetention,
+		SharePasswordCost:   e.cfg.Auth.BcryptCost,
 	})
 	if err != nil {
 		return err

@@ -1252,7 +1252,7 @@ func TestShareLifecycle(t *testing.T) {
 	}
 
 	// HEAD does not consume the download budget.
-	head, err := e.svc.DownloadShared(context.Background(), res.Token, false)
+	head, err := e.svc.DownloadShared(context.Background(), res.Token, "", false)
 	if err != nil {
 		t.Fatalf("HEAD share: %v", err)
 	}
@@ -1261,7 +1261,7 @@ func TestShareLifecycle(t *testing.T) {
 		t.Fatalf("HEAD consumed budget: %+v", head.Share)
 	}
 
-	dl, err := e.svc.DownloadShared(context.Background(), res.Token, true)
+	dl, err := e.svc.DownloadShared(context.Background(), res.Token, "", true)
 	if err != nil {
 		t.Fatalf("GET share: %v", err)
 	}
@@ -1271,7 +1271,7 @@ func TestShareLifecycle(t *testing.T) {
 		t.Fatalf("content = %q", body)
 	}
 	// Limit reached.
-	if _, err := e.svc.DownloadShared(context.Background(), res.Token, true); !errors.Is(err, domain.ErrGone) {
+	if _, err := e.svc.DownloadShared(context.Background(), res.Token, "", true); !errors.Is(err, domain.ErrGone) {
 		t.Fatalf("expected ErrGone, got %v", err)
 	}
 
@@ -1285,7 +1285,7 @@ func TestShareLifecycle(t *testing.T) {
 	if _, err := e.svc.RevokeShare(context.Background(), p, res.Share.ID); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
-	if _, err := e.svc.DownloadShared(context.Background(), res.Token, false); !errors.Is(err, domain.ErrGone) {
+	if _, err := e.svc.DownloadShared(context.Background(), res.Token, "", false); !errors.Is(err, domain.ErrGone) {
 		t.Fatalf("revoked share should be gone, got %v", err)
 	}
 
@@ -1315,10 +1315,10 @@ func TestShareExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.now = e.now.Add(2 * time.Hour)
-	if _, err := e.svc.DownloadShared(context.Background(), res.Token, true); !errors.Is(err, domain.ErrGone) {
+	if _, err := e.svc.DownloadShared(context.Background(), res.Token, "", true); !errors.Is(err, domain.ErrGone) {
 		t.Fatalf("expected ErrGone, got %v", err)
 	}
-	if _, err := e.svc.DownloadShared(context.Background(), "shr_not-a-token", false); !errors.Is(err, domain.ErrNotFound) {
+	if _, err := e.svc.DownloadShared(context.Background(), "shr_not-a-token", "", false); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for bad token, got %v", err)
 	}
 }
@@ -1372,5 +1372,40 @@ func TestGCSkipsWhenLeaseHeld(t *testing.T) {
 	}
 	if !report.Skipped {
 		t.Fatalf("expected skipped report, got %+v", report)
+	}
+}
+
+func TestSharePassword(t *testing.T) {
+	e := newTestEnvWith(t, Options{SharePasswordCost: 4})
+	p := e.principal()
+	file := e.upload(t, p, "protected.txt", "protected content").File
+	res, err := e.svc.CreateShare(context.Background(), CreateShareRequest{
+		Principal: p, FileID: file.ID, Password: "secret123",
+	})
+	if err != nil {
+		t.Fatalf("CreateShare: %v", err)
+	}
+	if !res.Share.HasPassword() || res.Share.PasswordHash == "" || res.Share.PasswordHash == "secret123" {
+		t.Fatalf("unexpected password hash: %+v", res.Share)
+	}
+	if _, err := e.svc.DownloadShared(context.Background(), res.Token, "", false); !errors.Is(err, domain.ErrSharePasswordRequired) {
+		t.Fatalf("expected required, got %v", err)
+	}
+	if _, err := e.svc.DownloadShared(context.Background(), res.Token, "wrong", false); !errors.Is(err, domain.ErrSharePasswordInvalid) {
+		t.Fatalf("expected invalid, got %v", err)
+	}
+	dl, err := e.svc.DownloadShared(context.Background(), res.Token, "secret123", true)
+	if err != nil {
+		t.Fatalf("DownloadShared: %v", err)
+	}
+	body, err := io.ReadAll(dl.Body)
+	_ = dl.Body.Close()
+	if err != nil || string(body) != "protected content" {
+		t.Fatalf("body=%q err=%v", body, err)
+	}
+	if _, err := e.svc.CreateShare(context.Background(), CreateShareRequest{
+		Principal: p, FileID: file.ID, Password: "short",
+	}); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("short password error = %v", err)
 	}
 }
