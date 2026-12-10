@@ -10,6 +10,7 @@
 - 迁移 `0007_p2p.sql`：`p2p_peers`、`p2p_peer_blobs`、`p2p_manifests`；同用户 peer 路由，公共分享 P2P 默认关闭。
 - P2P API：`/api/v1/p2p/peers`、`/api/v1/files/{id}/p2p`、`/api/v1/shares/{token}/p2p`；OpenAPI/契约测试与审计/指标。
 - 配置：`P2P_*`（默认关闭；启用需 `P2P_SIGNING_KEY`）。
+- 登录会话管理：`GET/DELETE /api/v1/me/sessions[/{id}]`，记录登录 User-Agent/来源地址，支持按设备撤销和保留当前会话撤销其他；审计 `session.revoke*`。
 - 分享密码保护：bcrypt 哈希、`X-Share-Password`、P2P manifest 同样校验；响应/列表只暴露 `password_protected`。
 - 运维：启动/GC 清理过期超过 24h 的 peer 广告；`admin gc` 输出 `p2p_peers_deleted`。
 

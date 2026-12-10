@@ -112,6 +112,68 @@ paths:
                 $ref: "#/components/schemas/User"
         "401":
           $ref: "#/components/responses/Unauthorized"
+  /api/v1/me/sessions:
+    get:
+      tags: [account]
+      summary: List active login sessions
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Active sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/LoginSession"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    delete:
+      tags: [account]
+      summary: Revoke all login sessions except the current one
+      responses:
+        "200":
+          description: Number of revoked sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties:
+                  revoked:
+                    type: integer
+                    format: int64
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/me/sessions/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    delete:
+      tags: [account]
+      summary: Revoke one login session
+      responses:
+        "204":
+          description: Session revoked
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /api/v1/me/api-keys:
     get:
       tags: [account]
@@ -1787,6 +1849,29 @@ components:
           description: |
             New lifetime. Omit to preserve the old key's expiry policy; 0 means
             no expiry (max 10 years).
+    LoginSession:
+      type: object
+      required: [id, created_at, expires_at, current]
+      properties:
+        id:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+          nullable: true
+        user_agent:
+          type: string
+        remote_addr:
+          type: string
+        current:
+          type: boolean
     APIKey:
       type: object
       required: [id, user_id, name, key_prefix, scopes, created_at]

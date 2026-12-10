@@ -158,6 +158,52 @@ func (r *fakeRepo) RevokeSession(_ context.Context, id uuid.UUID, now time.Time)
 	return true, nil
 }
 
+func (r *fakeRepo) RevokeSessionForUser(_ context.Context, id, userID uuid.UUID, now time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	session, ok := r.sessions[id]
+	if !ok || session.UserID != userID || session.RevokedAt != nil {
+		return false, nil
+	}
+	revoked := now
+	session.RevokedAt = &revoked
+	r.sessions[id] = session
+	r.revoked = append(r.revoked, id)
+	return true, nil
+}
+
+func (r *fakeRepo) RevokeOtherSessions(_ context.Context, userID, keepID uuid.UUID, now time.Time) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var n int64
+	for id, session := range r.sessions {
+		if session.UserID != userID || session.RevokedAt != nil || id == keepID {
+			continue
+		}
+		revoked := now
+		session.RevokedAt = &revoked
+		r.sessions[id] = session
+		r.revoked = append(r.revoked, id)
+		n++
+	}
+	return n, nil
+}
+
+func (r *fakeRepo) ListSessions(_ context.Context, userID uuid.UUID, now time.Time, limit int) ([]domain.Session, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.Session, 0)
+	for _, session := range r.sessions {
+		if session.UserID == userID && session.Active(now) {
+			out = append(out, session)
+		}
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
 func (r *fakeRepo) RevokeUserSessions(_ context.Context, userID uuid.UUID, now time.Time) (int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -515,5 +561,44 @@ func TestAPIKeyExpiryAndRotation(t *testing.T) {
 	other := auth.Principal{UserID: uuid.New(), Scopes: p.Scopes}
 	if _, _, err := svc.RotateAPIKey(ctx, RotateAPIKeyRequest{Principal: other, ID: permanent.ID}); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("foreign rotate = %v", err)
+	}
+}
+
+func TestSessionManagement(t *testing.T) {
+	t.Parallel()
+	svc := testService(t, true)
+	ctx := context.Background()
+	first, err := svc.Register(ctx, RegisterRequest{Username: "session-user", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := svc.Login(ctx, LoginRequest{Login: "session-user", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := auth.Principal{UserID: first.User.ID, SessionID: first.SessionID}
+	sessions, err := svc.ListSessions(ctx, p, 10)
+	if err != nil || len(sessions) != 2 {
+		t.Fatalf("ListSessions = %d, %v", len(sessions), err)
+	}
+	if err := svc.RevokeSession(ctx, p, second.SessionID); err != nil {
+		t.Fatalf("RevokeSession: %v", err)
+	}
+	sessions, err = svc.ListSessions(ctx, p, 10)
+	if err != nil || len(sessions) != 1 || sessions[0].ID != first.SessionID {
+		t.Fatalf("sessions after revoke = %+v, %v", sessions, err)
+	}
+	third, err := svc.Login(ctx, LoginRequest{Login: "session-user", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := svc.RevokeOtherSessions(ctx, p)
+	if err != nil || n != 1 {
+		t.Fatalf("RevokeOtherSessions = %d, %v", n, err)
+	}
+	_ = third
+	other := auth.Principal{UserID: uuid.New(), SessionID: uuid.New()}
+	if err := svc.RevokeSession(ctx, other, first.SessionID); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("foreign revoke = %v", err)
 	}
 }

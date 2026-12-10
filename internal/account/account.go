@@ -54,7 +54,10 @@ type Repository interface {
 
 	CreateSession(ctx context.Context, session domain.Session) error
 	RevokeSession(ctx context.Context, id uuid.UUID, now time.Time) (bool, error)
+	RevokeSessionForUser(ctx context.Context, id, userID uuid.UUID, now time.Time) (bool, error)
+	RevokeOtherSessions(ctx context.Context, userID, keepID uuid.UUID, now time.Time) (int64, error)
 	RevokeUserSessions(ctx context.Context, userID uuid.UUID, now time.Time) (int64, error)
+	ListSessions(ctx context.Context, userID uuid.UUID, now time.Time, limit int) ([]domain.Session, error)
 
 	CreateAPIKey(ctx context.Context, key auth.Key) error
 	GetAPIKeyForUser(ctx context.Context, id, userID uuid.UUID) (auth.Key, error)
@@ -292,6 +295,48 @@ func (s *Service) Logout(ctx context.Context, p auth.Principal) error {
 	}
 	s.audit(ctx, p, domain.ActionUserLogout, "success")
 	return nil
+}
+
+// ListSessions returns the caller's active login sessions.
+func (s *Service) ListSessions(ctx context.Context, p auth.Principal, limit int) ([]domain.Session, error) {
+	if p.UserID == uuid.Nil {
+		return nil, domain.ErrForbidden
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	return s.repo.ListSessions(ctx, p.UserID, s.now().UTC(), limit)
+}
+
+// RevokeSession revokes one of the caller's sessions by id.
+func (s *Service) RevokeSession(ctx context.Context, p auth.Principal, id uuid.UUID) error {
+	if p.UserID == uuid.Nil || id == uuid.Nil {
+		return domain.ErrForbidden
+	}
+	ok, err := s.repo.RevokeSessionForUser(ctx, id, p.UserID, s.now().UTC())
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return domain.ErrNotFound
+	}
+	s.audit(ctx, p, domain.ActionSessionRevoke, "success")
+	return nil
+}
+
+// RevokeOtherSessions keeps the current login session and revokes all others.
+// With an API key caller there is no current session, so all sessions are
+// revoked.
+func (s *Service) RevokeOtherSessions(ctx context.Context, p auth.Principal) (int64, error) {
+	if p.UserID == uuid.Nil {
+		return 0, domain.ErrForbidden
+	}
+	n, err := s.repo.RevokeOtherSessions(ctx, p.UserID, p.SessionID, s.now().UTC())
+	if err != nil {
+		return 0, err
+	}
+	s.audit(ctx, p, domain.ActionSessionRevokeOthers, "success")
+	return n, nil
 }
 
 // GetUser returns a user profile.
@@ -569,6 +614,7 @@ func (s *Service) issueSession(ctx context.Context, user domain.User, action str
 		return AuthResult{}, err
 	}
 	now := s.now().UTC()
+	meta := reqmeta.From(ctx)
 	session := domain.Session{
 		ID:          s.newID(),
 		UserID:      user.ID,
@@ -576,6 +622,9 @@ func (s *Service) issueSession(ctx context.Context, user domain.User, action str
 		TokenHash:   hash,
 		CreatedAt:   now,
 		ExpiresAt:   now.Add(s.sessionTTL),
+		LastSeenAt:  &now,
+		UserAgent:   truncateRunes(meta.UserAgent, 512),
+		RemoteAddr:  truncateRunes(meta.RemoteAddr, 128),
 	}
 	if err := s.repo.CreateSession(ctx, session); err != nil {
 		return AuthResult{}, err
@@ -641,6 +690,17 @@ func validateProfile(username, email string) (string, *string, error) {
 		mailPtr = &email
 	}
 	return username, mailPtr, nil
+}
+
+func truncateRunes(value string, max int) string {
+	if max <= 0 || len(value) <= max {
+		return value
+	}
+	runes := []rune(value)
+	if len(runes) <= max {
+		return value
+	}
+	return string(runes[:max])
 }
 
 func validatePassword(password string) error {

@@ -72,6 +72,9 @@ type AccountService interface {
 	GetUser(ctx context.Context, id uuid.UUID) (domain.User, error)
 	CreateAPIKey(ctx context.Context, req account.CreateAPIKeyRequest) (auth.Key, string, error)
 	ListAPIKeys(ctx context.Context, p auth.Principal) ([]auth.Key, error)
+	ListSessions(ctx context.Context, p auth.Principal, limit int) ([]domain.Session, error)
+	RevokeSession(ctx context.Context, p auth.Principal, id uuid.UUID) error
+	RevokeOtherSessions(ctx context.Context, p auth.Principal) (int64, error)
 	RevokeAPIKey(ctx context.Context, p auth.Principal, id uuid.UUID) error
 	RotateAPIKey(ctx context.Context, req account.RotateAPIKeyRequest) (auth.Key, string, error)
 	ListUsers(ctx context.Context, p auth.Principal, limit int) ([]domain.User, error)
@@ -155,6 +158,9 @@ func New(opts Options) (*Server, error) {
 	register("POST /api/v1/auth/login", s.handleLogin)
 	register("POST /api/v1/auth/logout", s.requireAuth(s.handleLogout))
 	register("GET /api/v1/me", s.require(auth.ScopeRead, s.handleMe))
+	register("GET /api/v1/me/sessions", s.require(auth.ScopeRead, s.handleListSessions))
+	register("DELETE /api/v1/me/sessions", s.require(auth.ScopeWrite, s.handleRevokeOtherSessions))
+	register("DELETE /api/v1/me/sessions/{id}", s.require(auth.ScopeWrite, s.handleRevokeSession))
 	register("GET /api/v1/me/api-keys", s.require(auth.ScopeRead, s.handleListMyKeys))
 	register("POST /api/v1/me/api-keys", s.require(auth.ScopeWrite, s.handleCreateMyKey))
 	register("DELETE /api/v1/me/api-keys/{id}", s.require(auth.ScopeWrite, s.handleRevokeMyKey))

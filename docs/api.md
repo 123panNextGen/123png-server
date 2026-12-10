@@ -83,6 +83,20 @@ DELETE /api/v1/me/api-keys/{id}
 - 列表返回 `expires_at`（可能为空），不返回令牌；撤销立即生效。
 - 只有管理员凭证可创建 `admin` 作用域 Key。
 
+### 登录会话管理
+
+```
+GET    /api/v1/me/sessions?limit=100
+DELETE /api/v1/me/sessions/{id}
+DELETE /api/v1/me/sessions        # 撤销除当前会话外的全部会话
+```
+
+- 列出当前用户未撤销、未过期的会话，按创建时间倒序；不返回会话令牌或哈希。
+- 每项包含 `id`、`created_at`、`expires_at`、`last_seen_at`、`user_agent`、`remote_addr`、`current`。
+- `DELETE /me/sessions/{id}` 只能撤销自己的会话；不存在返回 `404`。
+- `DELETE /me/sessions` 使用会话凭证时保留当前会话；使用 API Key 时没有“当前会话”，会撤销全部会话，返回 `{"revoked": n}`。
+- 撤销立即生效（会话校验不依赖缓存）。
+
 ### 管理员用户管理
 
 ```

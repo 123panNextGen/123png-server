@@ -91,29 +91,31 @@ type Blob struct {
 
 // Audit actions recorded by the service.
 const (
-	ActionFileUpload    = "file.upload"
-	ActionUploadCreate  = "upload.create"
-	ActionUploadAbort   = "upload.abort"
-	ActionFileInstant   = "file.instant"
-	ActionFileDownload  = "file.download"
-	ActionFileDelete    = "file.delete"
-	ActionFileRestore   = "file.restore"
-	ActionFilePurge     = "file.purge"
-	ActionShareCreate   = "share.create"
-	ActionShareRevoke   = "share.revoke"
-	ActionShareDownload = "share.download"
-	ActionShareUnlock   = "share.unlock"
-	ActionUserRegister  = "user.register"
-	ActionUserLogin     = "user.login"
-	ActionUserLogout    = "user.logout"
-	ActionUserStatus    = "user.status"
-	ActionKeyCreate     = "key.create"
-	ActionKeyRevoke     = "key.revoke"
-	ActionKeyRotate     = "key.rotate"
-	ActionP2PPeerCreate = "p2p.peer.create"
-	ActionP2PPeerUpdate = "p2p.peer.update"
-	ActionP2PPeerDelete = "p2p.peer.delete"
-	ActionP2PManifest   = "p2p.manifest"
+	ActionFileUpload          = "file.upload"
+	ActionUploadCreate        = "upload.create"
+	ActionUploadAbort         = "upload.abort"
+	ActionFileInstant         = "file.instant"
+	ActionFileDownload        = "file.download"
+	ActionFileDelete          = "file.delete"
+	ActionFileRestore         = "file.restore"
+	ActionFilePurge           = "file.purge"
+	ActionShareCreate         = "share.create"
+	ActionShareRevoke         = "share.revoke"
+	ActionShareDownload       = "share.download"
+	ActionShareUnlock         = "share.unlock"
+	ActionUserRegister        = "user.register"
+	ActionUserLogin           = "user.login"
+	ActionUserLogout          = "user.logout"
+	ActionUserStatus          = "user.status"
+	ActionKeyCreate           = "key.create"
+	ActionKeyRevoke           = "key.revoke"
+	ActionKeyRotate           = "key.rotate"
+	ActionSessionRevoke       = "session.revoke"
+	ActionSessionRevokeOthers = "session.revoke_others"
+	ActionP2PPeerCreate       = "p2p.peer.create"
+	ActionP2PPeerUpdate       = "p2p.peer.update"
+	ActionP2PPeerDelete       = "p2p.peer.delete"
+	ActionP2PManifest         = "p2p.manifest"
 )
 
 // Share is a signed public link to a file. Only the hash of the bearer token
@@ -187,6 +189,10 @@ type Session struct {
 	ExpiresAt   time.Time
 	LastSeenAt  *time.Time
 	RevokedAt   *time.Time
+	// UserAgent and RemoteAddr are captured at login for device/session
+	// management. They are never exposed as credentials.
+	UserAgent  string
+	RemoteAddr string
 }
 
 // Active reports whether the session may be used at now.

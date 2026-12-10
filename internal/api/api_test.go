@@ -542,6 +542,51 @@ func (f *fakeAccounts) Logout(_ context.Context, p auth.Principal) error {
 	return nil
 }
 
+func (f *fakeAccounts) ListSessions(_ context.Context, p auth.Principal, _ int) ([]domain.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now().UTC()
+	out := make([]domain.Session, 0, len(f.sessions))
+	for id := range f.sessions {
+		if p.SessionID != uuid.Nil && id != p.SessionID {
+			continue
+		}
+		out = append(out, domain.Session{
+			ID: id, UserID: p.UserID, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+			UserAgent: "test-agent", RemoteAddr: "127.0.0.1",
+		})
+	}
+	if p.SessionID == uuid.Nil {
+		out = append(out, domain.Session{
+			ID: uuid.New(), UserID: p.UserID, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+		})
+	}
+	return out, nil
+}
+
+func (f *fakeAccounts) RevokeSession(_ context.Context, _ auth.Principal, id uuid.UUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.sessions[id]; !ok {
+		return domain.ErrNotFound
+	}
+	delete(f.sessions, id)
+	return nil
+}
+
+func (f *fakeAccounts) RevokeOtherSessions(_ context.Context, p auth.Principal) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var n int64
+	for id := range f.sessions {
+		if id != p.SessionID {
+			delete(f.sessions, id)
+			n++
+		}
+	}
+	return n, nil
+}
+
 func (f *fakeAccounts) GetUser(_ context.Context, id uuid.UUID) (domain.User, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1778,4 +1823,51 @@ func TestAPIKeyRotationAndExpiry(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("negative expiry = %d", rec.Code)
 	}
+}
+
+func TestLoginSessionManagement(t *testing.T) {
+	t.Parallel()
+	api := newTestAPI(t, testAPIOptions{})
+	first, err := api.accounts.issue(api.user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := api.accounts.issue(api.user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authHeader := map[string]string{"Authorization": "Bearer " + first.Token}
+	rec := api.request(t, http.MethodGet, "/api/v1/me/sessions", nil, authHeader)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list sessions = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var listed struct {
+		Items []loginSessionResponse `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Items) != 1 || !listed.Items[0].Current || listed.Items[0].UserAgent == "" {
+		t.Fatalf("sessions = %+v", listed.Items)
+	}
+
+	rec = api.request(t, http.MethodDelete, "/api/v1/me/sessions/"+second.SessionID.String(), nil, authHeader)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("revoke session = %d", rec.Code)
+	}
+	third, err := api.accounts.issue(api.user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = api.request(t, http.MethodDelete, "/api/v1/me/sessions", nil, authHeader)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("revoke others = %d", rec.Code)
+	}
+	var revoked struct {
+		Revoked int64 `json:"revoked"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &revoked); err != nil || revoked.Revoked < 1 {
+		t.Fatalf("revoke others = %+v err=%v", revoked, err)
+	}
+	_ = third
 }

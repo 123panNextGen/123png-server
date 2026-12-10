@@ -795,10 +795,11 @@ func (s *Store) CreateSession(ctx context.Context, session domain.Session) error
 			DELETE FROM sessions
 			WHERE user_id = $2 AND (expires_at < now() OR revoked_at IS NOT NULL)
 		)
-		INSERT INTO sessions (id, user_id, token_hash, token_prefix, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6)`,
+		INSERT INTO sessions (id, user_id, token_hash, token_prefix, created_at, expires_at, last_seen_at, user_agent, remote_addr)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''), NULLIF($9, ''))`,
 		session.ID, session.UserID, session.TokenHash[:], session.TokenPrefix,
-		session.CreatedAt.UTC(), session.ExpiresAt.UTC())
+		session.CreatedAt.UTC(), session.ExpiresAt.UTC(), session.LastSeenAt,
+		session.UserAgent, session.RemoteAddr)
 	if err != nil {
 		return fmt.Errorf("insert session: %w", err)
 	}
@@ -809,6 +810,7 @@ func (s *Store) CreateSession(ctx context.Context, session domain.Session) error
 func (s *Store) FindSessionByHash(ctx context.Context, hash [32]byte) (domain.Session, domain.User, error) {
 	row := s.pool.QueryRow(ctx, `SELECT
 			s.id, s.user_id, s.token_prefix, s.created_at, s.expires_at, s.last_seen_at, s.revoked_at,
+			COALESCE(s.user_agent, ''), COALESCE(s.remote_addr, ''),
 			u.id, u.username, u.email, u.is_admin, u.status, u.created_at, u.updated_at, u.last_login_at
 		FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = $1`, hash[:])
@@ -821,6 +823,7 @@ func (s *Store) FindSessionByHash(ctx context.Context, hash [32]byte) (domain.Se
 	)
 	err := row.Scan(&session.ID, &session.UserID, &session.TokenPrefix, &session.CreatedAt,
 		&session.ExpiresAt, &session.LastSeenAt, &session.RevokedAt,
+		&session.UserAgent, &session.RemoteAddr,
 		&user.ID, &user.Username, &email, &user.IsAdmin, &status,
 		&user.CreatedAt, &user.UpdatedAt, &last)
 	if err != nil {
@@ -842,6 +845,66 @@ func (s *Store) RevokeSession(ctx context.Context, id uuid.UUID, now time.Time) 
 		return false, fmt.Errorf("revoke session: %w", err)
 	}
 	return tag.RowsAffected() > 0, nil
+}
+
+// RevokeSessionForUser revokes a session only when it belongs to userID.
+func (s *Store) RevokeSessionForUser(ctx context.Context, id, userID uuid.UUID, now time.Time) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE sessions SET revoked_at = $3
+		WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL`, id, userID, now.UTC())
+	if err != nil {
+		return false, fmt.Errorf("revoke user session: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// RevokeOtherSessions revokes all of a user's active sessions except keepID.
+// A nil keepID (uuid.Nil) revokes all active sessions.
+func (s *Store) RevokeOtherSessions(ctx context.Context, userID, keepID uuid.UUID, now time.Time) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE sessions SET revoked_at = $3
+		WHERE user_id = $1 AND revoked_at IS NULL
+		  AND ($2::uuid IS NULL OR id <> $2)`,
+		userID, nullableUUID(keepID), now.UTC())
+	if err != nil {
+		return 0, fmt.Errorf("revoke other sessions: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+func nullableUUID(id uuid.UUID) any {
+	if id == uuid.Nil {
+		return nil
+	}
+	return id
+}
+
+// ListSessions returns a user's active sessions, newest login first.
+func (s *Store) ListSessions(ctx context.Context, userID uuid.UUID, now time.Time, limit int) ([]domain.Session, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	rows, err := s.pool.Query(ctx, `SELECT id, user_id, token_prefix, created_at, expires_at,
+			last_seen_at, revoked_at, COALESCE(user_agent, ''), COALESCE(remote_addr, '')
+		FROM sessions
+		WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $2
+		ORDER BY created_at DESC, id DESC LIMIT $3`, userID, now.UTC(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
+	defer rows.Close()
+	out := make([]domain.Session, 0, limit)
+	for rows.Next() {
+		var session domain.Session
+		if err := rows.Scan(&session.ID, &session.UserID, &session.TokenPrefix,
+			&session.CreatedAt, &session.ExpiresAt, &session.LastSeenAt, &session.RevokedAt,
+			&session.UserAgent, &session.RemoteAddr); err != nil {
+			return nil, fmt.Errorf("scan session: %w", err)
+		}
+		out = append(out, session)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
+	return out, nil
 }
 
 // RevokeUserSessions revokes every active session of a user.

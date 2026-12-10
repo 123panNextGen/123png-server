@@ -765,3 +765,44 @@ func TestListBlobsAfter(t *testing.T) {
 		t.Fatalf("blob fields = %+v", next[0])
 	}
 }
+
+func TestSessionListingAndRevocation(t *testing.T) {
+	pool := testPool(t)
+	repo := New(pool)
+	ctx := context.Background()
+	key := createKey(t, repo)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	ids := make([]uuid.UUID, 0, 2)
+	for i, ua := range []string{"laptop", "phone"} {
+		_, hash, prefix, err := auth.GenerateSessionToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		session := domain.Session{
+			ID: uuid.New(), UserID: key.UserID, TokenHash: hash, TokenPrefix: prefix,
+			CreatedAt: now.Add(time.Duration(i) * time.Second), ExpiresAt: now.Add(time.Hour),
+			LastSeenAt: &now, UserAgent: ua, RemoteAddr: "127.0.0.1",
+		}
+		if err := repo.CreateSession(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, session.ID)
+	}
+	sessions, err := repo.ListSessions(ctx, key.UserID, now, 10)
+	if err != nil || len(sessions) != 2 {
+		t.Fatalf("ListSessions = %d, %v", len(sessions), err)
+	}
+	if sessions[0].UserAgent != "phone" || sessions[0].RemoteAddr != "127.0.0.1" {
+		t.Fatalf("latest session = %+v", sessions[0])
+	}
+	if ok, err := repo.RevokeSessionForUser(ctx, ids[1], uuid.New(), now); err != nil || ok {
+		t.Fatalf("foreign revoke = %v, %v", ok, err)
+	}
+	if n, err := repo.RevokeOtherSessions(ctx, key.UserID, ids[1], now); err != nil || n != 1 {
+		t.Fatalf("RevokeOtherSessions = %d, %v", n, err)
+	}
+	sessions, err = repo.ListSessions(ctx, key.UserID, now, 10)
+	if err != nil || len(sessions) != 1 || sessions[0].ID != ids[1] {
+		t.Fatalf("remaining sessions = %+v, %v", sessions, err)
+	}
+}

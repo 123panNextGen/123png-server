@@ -10,7 +10,7 @@
 
 ## 特性
 
-- **多用户**：用户名/邮箱注册、bcrypt 密码哈希、`ses_` 登录会话（仅存哈希、可撤销、可过期）、用户级文件/分享隔离；保留 API Key 作为编程凭证，并支持用户自助创建/撤销。
+- **多用户**：用户名/邮箱注册、bcrypt 密码哈希、`ses_` 登录会话（仅存哈希、可撤销、可过期、可列出登录设备并按设备撤销）、用户级文件/分享隔离；保留 API Key 作为编程凭证，并支持用户自助创建/撤销。
 - **内容去重**：以明文 SHA-256 为内容地址，相同内容在磁盘与数据库中只保存一份；文件记录与物理 Blob 分离，删除最后一个引用时才回收数据。
 - **分片/断点续传**：`POST /api/v1/uploads` 创建会话，分片可乱序/重传，`GET` 查询已收分片后续传，`POST .../complete` 流式校验哈希并组装；会话过期由 GC 清理。
 - **P2P 直连下载**：peer 注册缓存哈希，服务器签发短时 Ed25519 票据与 X25519 包装密钥；客户端按分片 SHA-256 校验、AES-GCM 传输、断点续传，失败自动回退服务器 Range。SDK 可选 UPnP/NAT-PMP 自动端口映射；默认仅同一用户 peer，P2P/公共分享 P2P 均需显式开启。
@@ -93,6 +93,7 @@ make build
 | `POST` | `/api/v1/auth/logout` | 认证 | 撤销当前会话 |
 | `GET` | `/api/v1/me` | `read` | 当前用户资料 |
 | `GET`/`POST` | `/api/v1/me/api-keys` | `read`/`write` | 自助管理 API Key |
+| `GET`/`DELETE` | `/api/v1/me/sessions[/{id}]` | `read`/`write` | 列出登录设备、按设备撤销、撤销其他设备 |
 | `DELETE` | `/api/v1/me/api-keys/{id}` | `write` | 撤销自己的 API Key |
 | `POST` | `/api/v1/me/api-keys/{id}/rotate` | `write` | 原子轮换：创建新 Key 并撤销旧 Key |
 | `GET`/`PATCH` | `/api/v1/admin/users[/{id}]` | `admin` | 管理员查看/禁用用户、授予管理员 |

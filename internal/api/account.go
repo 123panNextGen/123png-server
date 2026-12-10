@@ -353,3 +353,68 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, toUserResponse(user))
 }
+
+type loginSessionResponse struct {
+	ID         uuid.UUID  `json:"id"`
+	CreatedAt  time.Time  `json:"created_at"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
+	UserAgent  string     `json:"user_agent,omitempty"`
+	RemoteAddr string     `json:"remote_addr,omitempty"`
+	Current    bool       `json:"current"`
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	limit, err := parseIntQuery(r)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	sessions, err := s.accounts.ListSessions(r.Context(), p, limit)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	items := make([]loginSessionResponse, 0, len(sessions))
+	for _, session := range sessions {
+		var last *time.Time
+		if session.LastSeenAt != nil {
+			t := session.LastSeenAt.UTC()
+			last = &t
+		}
+		items = append(items, loginSessionResponse{
+			ID: session.ID, CreatedAt: session.CreatedAt.UTC(), ExpiresAt: session.ExpiresAt.UTC(),
+			LastSeenAt: last, UserAgent: session.UserAgent, RemoteAddr: session.RemoteAddr,
+			Current: p.SessionID != uuid.Nil && p.SessionID == session.ID,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil || id == uuid.Nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "session id must be a UUID")
+		return
+	}
+	if err := s.accounts.RevokeSession(r.Context(), p, id); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	revoked, err := s.accounts.RevokeOtherSessions(r.Context(), p)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"revoked": revoked})
+}
